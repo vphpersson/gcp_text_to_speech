@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	motmedelContext "github.com/Motmedel/utils_go/pkg/context"
-	motmedelErrors "github.com/Motmedel/utils_go/pkg/errors"
-	"github.com/Motmedel/utils_go/pkg/log/error_logger"
-	"github.com/vphpersson/argument_parser/pkg/argument_parser"
-	"github.com/vphpersson/argument_parser/pkg/types/option"
+	argument_parser "github.com/altshiftab/utils_go/pkg/cli/argument_parser"
+	"github.com/altshiftab/utils_go/pkg/cli/argument_parser/option"
+	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
+	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
+	"github.com/altshiftab/utils_go/pkg/log/error_logger"
 	"golang.org/x/sync/errgroup"
 	"io"
 	"log/slog"
@@ -36,11 +36,11 @@ func synthesizeChunks(
 	}
 
 	if voice == "" {
-		return nil, motmedelErrors.NewWithTrace(ErrEmptyVoice)
+		return nil, altshiftErrors.NewWithTrace(ErrEmptyVoice)
 	}
 
 	if languageCode == "" {
-		return nil, motmedelErrors.NewWithTrace(ErrEmptyLanguageCode)
+		return nil, altshiftErrors.NewWithTrace(ErrEmptyLanguageCode)
 	}
 
 	if len(chunks) == 0 {
@@ -49,12 +49,12 @@ func synthesizeChunks(
 
 	client, err := texttospeech.NewClient(ctx)
 	if err != nil {
-		return nil, motmedelErrors.NewWithTrace(fmt.Errorf("text to speech new client: %w", err))
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("text to speech new client: %w", err))
 	}
 	defer func() {
 		if err := client.Close(); err != nil {
 			slog.ErrorContext(
-				motmedelContext.WithErrorContextValue(ctx, fmt.Errorf("text to speech client close: %w", err)),
+				altshiftContext.WithError(ctx, fmt.Errorf("text to speech client close: %w", err)),
 				"An error occurred when closing the TTS client.",
 			)
 		}
@@ -86,7 +86,7 @@ func synthesizeChunks(
 
 				response, err := client.SynthesizeSpeech(errGroupCtx, request)
 				if err != nil {
-					return motmedelErrors.NewWithTrace(
+					return altshiftErrors.NewWithTrace(
 						fmt.Errorf("text to speech synthesize speech: %w", err),
 						chunk, languageCode, voice,
 					)
@@ -126,12 +126,12 @@ func chunkText(input string, size int) []string {
 
 func makeChunks(textFile *os.File) ([]string, error) {
 	if textFile == nil {
-		return nil, motmedelErrors.NewWithTrace(ErrNilFile)
+		return nil, altshiftErrors.NewWithTrace(ErrNilFile)
 	}
 
 	textBytes, err := io.ReadAll(textFile)
 	if err != nil {
-		return nil, motmedelErrors.NewWithTrace(fmt.Errorf("io read all: %w", err))
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("io read all: %w", err))
 	}
 
 	return chunkText(string(textBytes), 4500), nil
@@ -146,7 +146,7 @@ func main() {
 	voice := "en-US-Chirp3-HD-Orus"
 	languageCode := "en-US"
 
-	argumentParser := argument_parser.ArgumentParser{
+	argumentParser := argument_parser.Parser{
 		Options: []option.Option{
 			option.NewFileOption(
 				't',

@@ -1,13 +1,9 @@
 module gcp_text_to_speech
 
-go 1.24.0
-
-toolchain go1.24.5
+go 1.26
 
 require (
 	cloud.google.com/go/texttospeech v1.13.0
-	github.com/Motmedel/utils_go v0.0.231
-	github.com/vphpersson/argument_parser v0.0.2
 	golang.org/x/sync v0.16.0
 )
 
@@ -17,6 +13,7 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.2.8 // indirect
 	cloud.google.com/go/compute/metadata v0.7.0 // indirect
 	cloud.google.com/go/longrunning v0.6.7 // indirect
+	github.com/altshiftab/utils_go v1.26.0
 	github.com/felixge/httpsnoop v1.0.4 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

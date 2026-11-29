@@ -6,20 +6,17 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	// maxChunkBytes keeps a request's text under the API's limit of 5000 bytes.
-	maxChunkBytes = 4500
-	// maxSentenceBytes keeps a sentence under the length past which the API refuses it as too long.
-	maxSentenceBytes = 900
-)
+// maxChunkBytes is the most text a request holds. The API refuses a request holding a sentence longer than about 900
+// bytes ("This request contains sentences that are too long"), and finds sentences its own way: it reads on across
+// initials ("historian. B. G. Niebuhr"), and has read on across the end of a paragraph, so a request of sentences that
+// are each short enough here can still hold one too long to it. Kept under that as a whole, a request has none, whatever
+// the API makes of it.
+const maxChunkBytes = 800
 
-// piece is a span of the text that goes into a chunk whole. An open piece is part of a sentence too long to synthesize
-// at once, ending before the sentence does, so nothing may follow it in the same request: the API would read the two
-// as one sentence again.
+// piece is a span of the text that goes into a chunk whole.
 type piece struct {
 	start int
 	end   int
-	open  bool
 }
 
 // isTerminator says whether r ends a sentence.
@@ -93,11 +90,11 @@ func trimmedEnd(text string, start int, end int) int {
 
 // sentenceSpans splits text into its sentences, each span running from the sentence's first rune that is not a space
 // to where the next one starts. A sentence ends after a terminator, and any terminators and closers following it, when a
-// space or the end of the text comes next (a full-width terminator needs none).
+// space or the end of the text comes next (a full-width terminator needs none). Chunks are packed with them, so that a
+// chunk ends where a sentence does.
 //
-// Only punctuation ends one, as the API's refusal of long sentences ("split them up with sentence ending punctuation")
-// implies its own reading does: a heading, or lines of verse, separated by blank lines but not punctuated are one
-// sentence to it, and are measured as one here.
+// Only punctuation ends one: a heading, or lines of verse, separated by blank lines but not punctuated, go with the
+// sentence after them.
 func sentenceSpans(text string) [][2]int {
 	var spans [][2]int
 	start := skipSpace(text, 0)
@@ -178,9 +175,8 @@ func tailStart(text string, start int, end int) int {
 }
 
 // splitSentence splits the sentence text[start:end], which starts and ends with a rune that is not a space, into pieces
-// of at most limit bytes, each but the last open. Every cut falls between runes, and each piece holds at least one. No
-// cut falls inside the punctuation that ends the sentence: a closing quote cut from its full stop would begin the next
-// piece, and be read with the sentence after it as one.
+// of at most limit bytes. Every cut falls between runes, and each piece holds at least one. No cut falls inside the
+// punctuation that ends the sentence, which would leave a closing quote to begin the next piece.
 func splitSentence(text string, start int, end int, limit int) []*piece {
 	tail := tailStart(text, start, end)
 
@@ -202,7 +198,7 @@ func splitSentence(text string, start int, end int, limit int) []*piece {
 		if split == 0 {
 			split = cut - start
 		}
-		pieces = append(pieces, &piece{start: start, end: trimmedEnd(text, start, start+split), open: true})
+		pieces = append(pieces, &piece{start: start, end: trimmedEnd(text, start, start+split)})
 		start = skipSpace(text, start+split)
 	}
 	if start < end {
@@ -212,12 +208,10 @@ func splitSentence(text string, start int, end int, limit int) []*piece {
 	return pieces
 }
 
-// chunkText splits text into the chunks the API is to synthesize one at a time: each at most maxChunk bytes, cut
-// between sentences, with a sentence longer than maxSentence split at line, clause or word breaks into pieces that end
-// their chunks. Chunks are trimmed, and none is empty; text holding nothing but spaces has none.
-func chunkText(text string, maxChunk int, maxSentence int) []string {
-	maxSentence = min(maxSentence, maxChunk)
-
+// chunkText splits text into the chunks the API is to synthesize one at a time: each at most limit bytes, packed with
+// whole sentences, so that chunks join where a pause belongs, and with a sentence longer than limit split at line,
+// clause or word breaks. Chunks are trimmed, and none is empty; text holding nothing but spaces has none.
+func chunkText(text string, limit int) []string {
 	var chunks []string
 	chunkStart, chunkEnd := -1, -1
 	flush := func() {
@@ -235,17 +229,14 @@ func chunkText(text string, maxChunk int, maxSentence int) []string {
 			continue
 		}
 
-		for _, p := range splitSentence(text, span[0], end, maxSentence) {
-			if chunkStart >= 0 && p.end-chunkStart > maxChunk {
+		for _, p := range splitSentence(text, span[0], end, limit) {
+			if chunkStart >= 0 && p.end-chunkStart > limit {
 				flush()
 			}
 			if chunkStart < 0 {
 				chunkStart = p.start
 			}
 			chunkEnd = p.end
-			if p.open {
-				flush()
-			}
 		}
 	}
 	flush()

@@ -115,7 +115,7 @@ func readChunks(textFile *os.File) ([]string, error) {
 		)
 	}
 
-	chunks := chunkText(string(textBytes), maxChunkBytes, maxSentenceBytes)
+	chunks := chunkText(string(textBytes), maxChunkBytes)
 	if len(chunks) == 0 {
 		return nil, altshiftErrors.NewWithTrace(empty_error.New("text"))
 	}
@@ -230,8 +230,25 @@ func run(ctx context.Context, opts *options) error {
 		return fmt.Errorf("new client: %w", err)
 	}
 
-	if err := synthesize(ctx, client, chunks, out, opts.voice, opts.languageCode, opts.concurrency); err != nil {
+	cacheDir, err := defaultCacheDir()
+	if err != nil {
+		return fmt.Errorf("default cache dir: %w", err)
+	}
+	if err := pruneCache(cacheDir, cacheMaxAge, time.Now()); err != nil {
+		slog.WarnContext(ctx, fmt.Sprintf("Could not prune the cache: %v", err))
+	}
+	cache, err := newChunkCache(client, cacheDir)
+	if err != nil {
+		return fmt.Errorf("new chunk cache: %w", err)
+	}
+
+	if err := synthesize(ctx, cache, chunks, out, opts.voice, opts.languageCode, opts.concurrency); err != nil {
 		return fmt.Errorf("synthesize: %w", err)
+	}
+
+	// The output holds it all now.
+	if err := cache.forget(); err != nil {
+		slog.WarnContext(ctx, fmt.Sprintf("Could not remove the cached audio: %v", err))
 	}
 
 	return nil

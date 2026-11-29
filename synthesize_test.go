@@ -25,11 +25,15 @@ type fakeSynthesizer struct {
 	inFlight    int
 	maxInFlight int
 	requests    []*text_to_speech.SynthesizeSpeechRequest
+	// completed are the chunks synthesized, in the order they finished.
+	completed []string
 
 	// delay holds each call open, so that calls made at once overlap.
 	delay time.Duration
 	// failOn is a chunk refused.
 	failOn string
+	// failWhenInFlight holds the refusal back until that many requests are in flight.
+	failWhenInFlight int
 	// silent gives no audio.
 	silent bool
 	// onCall is called at the start of each call.
@@ -55,6 +59,19 @@ func (f *fakeSynthesizer) SynthesizeSpeech(
 	if f.onCall != nil {
 		f.onCall()
 	}
+
+	text := request.Input.Text
+	if text == f.failOn {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			f.mu.Lock()
+			inFlight := f.inFlight
+			f.mu.Unlock()
+			if inFlight >= f.failWhenInFlight {
+				break
+			}
+		}
+		return nil, errSynthesis
+	}
 	if f.delay > 0 {
 		select {
 		case <-time.After(f.delay):
@@ -62,14 +79,13 @@ func (f *fakeSynthesizer) SynthesizeSpeech(
 			return nil, ctx.Err()
 		}
 	}
-
-	text := request.Input.Text
-	switch {
-	case text == f.failOn:
-		return nil, errSynthesis
-	case f.silent:
+	if f.silent {
 		return nil, nil
 	}
+
+	f.mu.Lock()
+	f.completed = append(f.completed, text)
+	f.mu.Unlock()
 	return []byte("<" + text + ">"), nil
 }
 
@@ -263,5 +279,28 @@ func TestSynthesizeChunks_ChunkTimeout(t *testing.T) {
 				t.Errorf("took %s", elapsed)
 			}
 		})
+	}
+}
+
+// TestSynthesizeChunks_FailureLetsInFlightFinish checks that a chunk refused stops any more from being started, but
+// lets those in flight finish, which are paid for either way.
+func TestSynthesizeChunks_FailureLetsInFlightFinish(t *testing.T) {
+	t.Parallel()
+
+	// Chunk 1 is refused once chunks 0 and 2 are in flight beside it.
+	client := &fakeSynthesizer{failOn: "chunk 1", failWhenInFlight: 3, delay: 50 * time.Millisecond}
+	_, err := synthesizeChunks(context.Background(), client, letters(10), "v", "en-US", 3, time.Minute)
+	if !errors.Is(err, errSynthesis) {
+		t.Fatalf("err = %v, want %v", err, errSynthesis)
+	}
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	completed := slices.Sorted(slices.Values(client.completed))
+	if !slices.Equal(completed, []string{"chunk 0", "chunk 2"}) {
+		t.Errorf("completed %q, want the chunks in flight", completed)
+	}
+	if len(client.requests) != 3 {
+		t.Errorf("%d requests made, want the 3 started before the refusal", len(client.requests))
 	}
 }

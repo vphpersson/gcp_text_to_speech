@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech"
@@ -61,39 +62,49 @@ func synthesizeChunks(
 
 	audio := make([][]byte, len(chunks))
 
-	errGroup, errGroupCtx := errgroup.WithContext(ctx)
+	// After a failure no chunk more is started, but those in flight are let finish rather than cancelled: Google bills
+	// them either way, and a cache keeps them for the run that follows.
+	var failed atomic.Bool
+	var errGroup errgroup.Group
 	errGroup.SetLimit(concurrency)
 
 	for i, chunk := range chunks {
-		if errGroupCtx.Err() != nil {
+		if failed.Load() || ctx.Err() != nil {
 			break
 		}
 
 		errGroup.Go(
 			func() error {
+				// Started after a failure, when Go was waiting for a free slot.
+				if failed.Load() {
+					return nil
+				}
+
 				request := &text_to_speech.SynthesizeSpeechRequest{
 					Input:       &text_to_speech.SynthesisInput{Text: chunk},
 					Voice:       &text_to_speech.VoiceSelectionParams{LanguageCode: languageCode, Name: voice},
 					AudioConfig: &text_to_speech.AudioConfig{AudioEncoding: text_to_speech.AudioEncodingMp3},
 				}
 
-				chunkCtx, cancel := context.WithTimeout(errGroupCtx, chunkTimeout)
+				chunkCtx, cancel := context.WithTimeout(ctx, chunkTimeout)
 				defer cancel()
 
 				content, err := client.SynthesizeSpeech(chunkCtx, request)
 				if err != nil {
+					failed.Store(true)
 					return altshiftErrors.New(
 						fmt.Errorf("text to speech synthesize speech: %w", err),
 						i+1, chunk, languageCode, voice,
 					)
 				}
 				if len(content) == 0 {
+					failed.Store(true)
 					return altshiftErrors.NewWithTrace(empty_error.New("audio content"), i+1, chunk)
 				}
 
 				audio[i] = content
 
-				slog.InfoContext(errGroupCtx, fmt.Sprintf("Synthesized chunk %d of %d.", i+1, len(chunks)))
+				slog.InfoContext(ctx, fmt.Sprintf("Synthesized chunk %d of %d.", i+1, len(chunks)))
 
 				return nil
 			},

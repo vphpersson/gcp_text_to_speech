@@ -51,109 +51,96 @@ func TestChunkText(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name        string
-		text        string
-		maxChunk    int
-		maxSentence int
-		expected    []string
+		name     string
+		text     string
+		limit    int
+		expected []string
 	}{
-		{name: "empty", text: "", maxChunk: 4500, maxSentence: 900, expected: nil},
-		{name: "only spaces", text: "\n\n", maxChunk: 4500, maxSentence: 900, expected: nil},
-		{name: "leading spaces", text: strings.Repeat(" ", 50) + "Hello.", maxChunk: 20, maxSentence: 20, expected: []string{"Hello."}},
+		{name: "empty", text: "", limit: 900, expected: nil},
+		{name: "only spaces", text: "\n\n", limit: 900, expected: nil},
+		{name: "leading spaces", text: strings.Repeat(" ", 50) + "Hello.", limit: 20, expected: []string{"Hello."}},
 		{
-			name:        "sentences packed into chunks",
-			text:        "One. Two. Three. Four.",
-			maxChunk:    10,
-			maxSentence: 10,
-			expected:    []string{"One. Two.", "Three.", "Four."},
+			name:     "sentences packed into chunks",
+			text:     "One. Two. Three. Four.",
+			limit:    10,
+			expected: []string{"One. Two.", "Three.", "Four."},
 		},
 		{
-			name:        "a long sentence split at a space",
-			text:        "aaaa bbbb cccc dddd.",
-			maxChunk:    100,
-			maxSentence: 10,
-			expected:    []string{"aaaa bbbb", "cccc dddd."},
+			name:     "a long sentence split at a space",
+			text:     "aaaa bbbb cccc dddd.",
+			limit:    10,
+			expected: []string{"aaaa bbbb", "cccc dddd."},
 		},
 		{
-			name:        "the sentence before a split one shares its first piece's chunk",
-			text:        "Hi. aaaa bbbb cccc.",
-			maxChunk:    100,
-			maxSentence: 10,
-			expected:    []string{"Hi. aaaa bbbb", "cccc."},
+			name:     "a piece of a split sentence packs with the sentence before it",
+			text:     "Hi. aaaa bbbb cccc.",
+			limit:    13,
+			expected: []string{"Hi. aaaa bbbb", "cccc."},
 		},
 		{
-			name:        "the sentence after a split one shares its last piece's chunk",
-			text:        "aaaa bbbb cccc. Next.",
-			maxChunk:    100,
-			maxSentence: 10,
-			expected:    []string{"aaaa bbbb", "cccc. Next."},
+			name:     "a piece of a split sentence packs with the sentence after it",
+			text:     "aaaa bbbb cccc. Next.",
+			limit:    12,
+			expected: []string{"aaaa bbbb", "cccc. Next."},
 		},
 		{
-			name:        "a closing quote stays with its full stop",
-			text:        strings.Repeat("a", 20) + `." bbbbbbbbb.`,
-			maxChunk:    100,
-			maxSentence: 21,
-			expected:    []string{strings.Repeat("a", 20), `." bbbbbbbbb.`},
+			name:     "a closing quote stays with its full stop",
+			text:     strings.Repeat("a", 20) + `." bbbbbbbbb.`,
+			limit:    21,
+			expected: []string{strings.Repeat("a", 20), `." bbbbbbbbb.`},
 		},
 		{
-			name:        "a heading is read with the sentence after it",
-			text:        "Title\n\naaaa bbbb cccc.",
-			maxChunk:    100,
-			maxSentence: 10,
-			expected:    []string{"Title", "aaaa bbbb", "cccc."},
+			name:     "a heading is read with the sentence after it",
+			text:     "Title\n\naaaa bbbb cccc.",
+			limit:    10,
+			expected: []string{"Title", "aaaa bbbb", "cccc."},
 		},
 		{
-			name:        "a clause break before a later space",
-			text:        "aaaaaa, bb cccc dddd",
-			maxChunk:    100,
-			maxSentence: 12,
-			expected:    []string{"aaaaaa,", "bb cccc dddd"},
+			name:     "a clause break before a later space",
+			text:     "aaaaaa, bb cccc dddd",
+			limit:    12,
+			expected: []string{"aaaaaa,", "bb cccc dddd"},
 		},
 		{
-			name:        "a comma inside a number is no clause break",
-			text:        "aaaa 1,000,000,000",
-			maxChunk:    100,
-			maxSentence: 12,
-			expected:    []string{"aaaa", "1,000,000,000"[:12], "0"},
+			name:     "a comma inside a number is no clause break",
+			text:     "aaaa 1,000,000,000",
+			limit:    12,
+			expected: []string{"aaaa", "1,000,000,000"[:12], "0"},
 		},
 		{
-			name:        "a line break before a later clause break",
-			text:        "aaaaaa\nbb, cc dd ee",
-			maxChunk:    100,
-			maxSentence: 12,
-			expected:    []string{"aaaaaa", "bb, cc dd ee"},
+			name:     "a line break before a later clause break",
+			text:     "aaaaaa\nbb, cc dd ee",
+			limit:    12,
+			expected: []string{"aaaaaa", "bb, cc dd ee"},
 		},
 		{
-			name:        "no break at all",
-			text:        "abcdefghijklmno",
-			maxChunk:    100,
-			maxSentence: 5,
-			expected:    []string{"abcde", "fghij", "klmno"},
+			name:     "no break at all",
+			text:     "abcdefghijklmno",
+			limit:    5,
+			expected: []string{"abcde", "fghij", "klmno"},
 		},
 		{
-			name:        "a cut that would fall inside a rune",
-			text:        "a日本語日本語",
-			maxChunk:    100,
-			maxSentence: 6,
-			expected:    []string{"a日", "本語", "日本", "語"},
+			name:     "a cut that would fall inside a rune",
+			text:     "a日本語日本語",
+			limit:    6,
+			expected: []string{"a日", "本語", "日本", "語"},
 		},
 		{
-			name:        "a limit smaller than a rune",
-			text:        "日本",
-			maxChunk:    100,
-			maxSentence: 1,
-			expected:    []string{"日", "本"},
+			name:     "a limit smaller than a rune",
+			text:     "日本",
+			limit:    1,
+			expected: []string{"日", "本"},
 		},
-		{name: "no limit at all", text: "ab", maxChunk: 0, maxSentence: 0, expected: []string{"a", "b"}},
+		{name: "no limit at all", text: "ab", limit: 0, expected: []string{"a", "b"}},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := chunkText(testCase.text, testCase.maxChunk, testCase.maxSentence)
+			got := chunkText(testCase.text, testCase.limit)
 			if !slices.Equal(got, testCase.expected) {
-				t.Errorf("chunkText(%q, %d, %d) = %q, want %q", testCase.text, testCase.maxChunk, testCase.maxSentence, got, testCase.expected)
+				t.Errorf("chunkText(%q, %d) = %q, want %q", testCase.text, testCase.limit, got, testCase.expected)
 			}
 		})
 	}
@@ -166,32 +153,6 @@ func withoutSpace(text string) string {
 		}
 		return r
 	}, text)
-}
-
-// longestUnpunctuated returns the most bytes of chunk, spaces aside at either end, that no terminator ends: the longest
-// sentence the API can find in it, whatever it makes of spaces and line breaks. The closers after a terminator belong to
-// the sentence it ends. It reads the text on its own, rather than through sentenceSpans, so as not to share its
-// mistakes.
-func longestUnpunctuated(chunk string) int {
-	longest := 0
-	start := 0
-	runes := []rune(chunk)
-	offset := 0
-	for i := 0; i < len(runes); i++ {
-		size := utf8.RuneLen(runes[i])
-		offset += size
-		if !isTerminator(runes[i]) {
-			continue
-		}
-		for i+1 < len(runes) && (isTerminator(runes[i+1]) || isCloser(runes[i+1])) {
-			i++
-			offset += utf8.RuneLen(runes[i])
-		}
-		longest = max(longest, len(strings.TrimSpace(chunk[start:offset])))
-		start = offset
-	}
-
-	return max(longest, len(strings.TrimSpace(chunk[start:])))
 }
 
 // TestChunkTextLongInputs checks, on texts of the size a book is chunked at, what every chunking must keep: chunks the
@@ -223,6 +184,13 @@ func TestChunkTextLongInputs(t *testing.T) {
 		{name: "unpunctuated lines between blank lines", text: strings.Repeat(strings.Repeat("x", 79)+"\n\n", 30)},
 		{name: "a long sentence ending in a quote", text: strings.Repeat("a", 899) + `." ` + strings.Repeat("b", 899) + "."},
 		{name: "a long full-width sentence ending in a closer", text: strings.Repeat("あ", 299) + "。」" + strings.Repeat("い", 299) + "。"},
+		{
+			// The kind of text the API read as one sentence past the paragraph's end and the initials.
+			name: "paragraphs of sentences with initials",
+			text: strings.Repeat("It was there that the historian was first praised. B. G. Niebuhr, often called the first modern historian, "+
+				"praised him; and L. Von Ranke admired him at the end of his life, as T. B. Macaulay did.\n\n", 40),
+			chunkEnd: ".",
+		},
 		{name: "many leading spaces", text: strings.Repeat(" ", 5000) + "Hello."},
 		{name: "a space before a long token", text: " " + strings.Repeat("x", 5000)},
 	}
@@ -231,7 +199,7 @@ func TestChunkTextLongInputs(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			chunks := chunkText(testCase.text, maxChunkBytes, maxSentenceBytes)
+			chunks := chunkText(testCase.text, maxChunkBytes)
 			if len(chunks) == 0 {
 				t.Fatal("no chunks")
 			}
@@ -248,10 +216,6 @@ func TestChunkTextLongInputs(t *testing.T) {
 					t.Errorf("chunk %d is not trimmed", i)
 				case testCase.chunkEnd != "" && !strings.HasSuffix(chunk, testCase.chunkEnd):
 					t.Errorf("chunk %d ends mid-sentence: %q", i, chunk[max(len(chunk)-20, 0):])
-				}
-
-				if longest := longestUnpunctuated(chunk); longest > maxSentenceBytes {
-					t.Errorf("chunk %d has %d bytes without a sentence's end", i, longest)
 				}
 			}
 

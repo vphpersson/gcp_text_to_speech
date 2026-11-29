@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,8 +82,8 @@ func (cache *chunkCache) remember(path string) {
 	cache.used[path] = struct{}{}
 }
 
-// store writes the audio through a temporary file renamed into place, so that a run reading the entry never reads
-// part of it.
+// store writes the audio, followed by its sha256, through a temporary file synced and renamed into place, so that a
+// run reading the entry never reads part of it, and one left short by a crash is known for what it is.
 func (cache *chunkCache) store(path string, audio []byte) error {
 	file, err := os.CreateTemp(cache.dir, ".*.tmp")
 	if err != nil {
@@ -90,17 +91,48 @@ func (cache *chunkCache) store(path string, audio []byte) error {
 	}
 	temporaryPath := file.Name()
 
-	_, writeErr := file.Write(audio)
+	remove := func() error {
+		if err := os.Remove(temporaryPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return altshiftErrors.NewWithTrace(fmt.Errorf("os remove: %w", err), temporaryPath)
+		}
+		return nil
+	}
+
+	sum := sha256.Sum256(audio)
+	_, writeErr := file.Write(append(slices.Clip(audio), sum[:]...))
+	syncErr := file.Sync()
 	closeErr := file.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		return errors.Join(altshiftErrors.NewWithTrace(fmt.Errorf("file write: %w", err), temporaryPath), os.Remove(temporaryPath))
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return errors.Join(altshiftErrors.NewWithTrace(fmt.Errorf("file write: %w", err), temporaryPath), remove())
 	}
 
 	if err := os.Rename(temporaryPath, path); err != nil {
-		return errors.Join(altshiftErrors.NewWithTrace(fmt.Errorf("os rename: %w", err), temporaryPath, path), os.Remove(temporaryPath))
+		return errors.Join(altshiftErrors.NewWithTrace(fmt.Errorf("os rename: %w", err), temporaryPath, path), remove())
 	}
 
 	return nil
+}
+
+// load returns the audio an entry holds, or false when it holds none that can be trusted: missing, empty, or not
+// ending in the sha256 of what comes before.
+func load(path string) ([]byte, bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, altshiftErrors.NewWithTrace(fmt.Errorf("os read file: %w", err), path)
+	}
+
+	if len(data) <= sha256.Size {
+		return nil, false, nil
+	}
+	audio, sum := data[:len(data)-sha256.Size], data[len(data)-sha256.Size:]
+	if want := sha256.Sum256(audio); string(sum) != string(want[:]) {
+		return nil, false, nil
+	}
+
+	return audio, true, nil
 }
 
 // SynthesizeSpeech answers a request from the cache when it can, and otherwise asks the synthesizer and keeps its
@@ -115,13 +147,13 @@ func (cache *chunkCache) SynthesizeSpeech(
 		return nil, fmt.Errorf("entry path: %w", err)
 	}
 
-	audio, err := os.ReadFile(path)
-	switch {
-	case err == nil && len(audio) > 0:
+	audio, ok, err := load(path)
+	if err != nil {
+		slog.WarnContext(ctx, fmt.Sprintf("Could not read the cached audio: %v", err))
+	}
+	if ok {
 		cache.remember(path)
 		return audio, nil
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		slog.WarnContext(ctx, fmt.Sprintf("Could not read the cached audio %s: %v", path, err))
 	}
 
 	audio, err = cache.inner.SynthesizeSpeech(ctx, request, options...)

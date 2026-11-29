@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"sync/atomic"
 	"time"
 
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech"
@@ -12,7 +11,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
 	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
-	"golang.org/x/sync/errgroup"
+	altshiftErrgroup "github.com/altshiftab/utils_go/pkg/sync/errgroup"
 )
 
 type speechSynthesizer interface {
@@ -62,22 +61,20 @@ func synthesizeChunks(
 
 	audio := make([][]byte, len(chunks))
 
-	// After a failure no chunk more is started, but those in flight are let finish rather than cancelled: Google bills
-	// them either way, and a cache keeps them for the run that follows.
-	var failed atomic.Bool
-	var errGroup errgroup.Group
+	// The first failure cancels the rest: those in flight and those not yet started.
+	errGroup, errGroupCtx := altshiftErrgroup.WithContext(ctx)
 	errGroup.SetLimit(concurrency)
 
 	for i, chunk := range chunks {
-		if failed.Load() || ctx.Err() != nil {
+		if errGroupCtx.Err() != nil {
 			break
 		}
 
 		errGroup.Go(
 			func() error {
-				// Started after a failure, when Go was waiting for a free slot.
-				if failed.Load() {
-					return nil
+				// Go may have waited for a free slot while the first failure cancelled the rest.
+				if err := errGroupCtx.Err(); err != nil {
+					return err
 				}
 
 				request := &text_to_speech.SynthesizeSpeechRequest{
@@ -86,25 +83,23 @@ func synthesizeChunks(
 					AudioConfig: &text_to_speech.AudioConfig{AudioEncoding: text_to_speech.AudioEncodingMp3},
 				}
 
-				chunkCtx, cancel := context.WithTimeout(ctx, chunkTimeout)
+				chunkCtx, cancel := context.WithTimeout(errGroupCtx, chunkTimeout)
 				defer cancel()
 
 				content, err := client.SynthesizeSpeech(chunkCtx, request)
 				if err != nil {
-					failed.Store(true)
 					return altshiftErrors.New(
 						fmt.Errorf("text to speech synthesize speech: %w", err),
 						i+1, chunk, languageCode, voice,
 					)
 				}
 				if len(content) == 0 {
-					failed.Store(true)
 					return altshiftErrors.NewWithTrace(empty_error.New("audio content"), i+1, chunk)
 				}
 
 				audio[i] = content
 
-				slog.InfoContext(ctx, fmt.Sprintf("Synthesized chunk %d of %d.", i+1, len(chunks)))
+				slog.InfoContext(errGroupCtx, fmt.Sprintf("Synthesized chunk %d of %d.", i+1, len(chunks)))
 
 				return nil
 			},

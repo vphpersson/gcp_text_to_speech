@@ -27,7 +27,8 @@ func TestSentenceSpans(t *testing.T) {
 		{name: "a run of terminators", text: "Wait... What?! No.", expected: []string{"Wait... ", "What?! ", "No."}},
 		{name: "full-width terminators", text: "今日は。明日は！", expected: []string{"今日は。", "明日は！"}},
 		{name: "a full-width closer", text: "「はい。」次", expected: []string{"「はい。」", "次"}},
-		{name: "a blank line ends no sentence", text: "Chapter One\n\nIt began.", expected: []string{"Chapter One\n\nIt began."}},
+		{name: "a blank line", text: "Chapter One\n\nIt began.", expected: []string{"Chapter One\n\n", "It began."}},
+		{name: "a blank line holding spaces", text: "One\n  \r\nTwo", expected: []string{"One\n  \r\n", "Two"}},
 		{name: "a blank line after a full stop", text: "One.\n\nTwo.", expected: []string{"One.\n\n", "Two."}},
 		{name: "a single line break", text: "No stop\nhere", expected: []string{"No stop\nhere"}},
 	}
@@ -90,10 +91,10 @@ func TestChunkText(t *testing.T) {
 			expected: []string{strings.Repeat("a", 20), `." bbbbbbbbb.`},
 		},
 		{
-			name:     "a heading is read with the sentence after it",
+			name:     "a chunk ends at a paragraph rather than inside its sentence",
 			text:     "Title\n\naaaa bbbb cccc.",
-			limit:    10,
-			expected: []string{"Title", "aaaa bbbb", "cccc."},
+			limit:    16,
+			expected: []string{"Title", "aaaa bbbb cccc."},
 		},
 		{
 			name:     "a clause break before a later space",
@@ -146,6 +147,11 @@ func TestChunkText(t *testing.T) {
 	}
 }
 
+func startsWithCloser(chunk string) bool {
+	r, _ := utf8.DecodeRuneInString(chunk)
+	return isCloser(r)
+}
+
 func withoutSpace(text string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
@@ -156,7 +162,7 @@ func withoutSpace(text string) string {
 }
 
 // TestChunkTextLongInputs checks, on texts of the size a book is chunked at, what every chunking must keep: chunks the
-// API takes (non-empty, trimmed, valid UTF-8, under both limits), with nothing of the text lost or reordered.
+// API takes (non-empty, trimmed, valid UTF-8, under the limit), with nothing of the text lost or reordered.
 func TestChunkTextLongInputs(t *testing.T) {
 	t.Parallel()
 
@@ -182,8 +188,9 @@ func TestChunkTextLongInputs(t *testing.T) {
 		{name: "one very long sentence", text: strings.Repeat("word ", 1000) + "end.", fieldOk: word},
 		{name: "a heading before a long sentence", text: "Chapter One\n\n" + strings.Repeat("word ", 300) + "end.", fieldOk: func(field string) bool { return word(field) || field == "Chapter" || field == "One" }},
 		{name: "unpunctuated lines between blank lines", text: strings.Repeat(strings.Repeat("x", 79)+"\n\n", 30)},
-		{name: "a long sentence ending in a quote", text: strings.Repeat("a", 899) + `." ` + strings.Repeat("b", 899) + "."},
-		{name: "a long full-width sentence ending in a closer", text: strings.Repeat("あ", 299) + "。」" + strings.Repeat("い", 299) + "。"},
+		// Cut at the limit between the full stop and the closer after it, but for splitSentence keeping them together.
+		{name: "a long sentence ending in a quote", text: strings.Repeat("a", maxChunkBytes-1) + `." ` + strings.Repeat("b", maxChunkBytes-1) + "."},
+		{name: "a long full-width sentence ending in a closer", text: strings.Repeat("あ", (maxChunkBytes-5)/3) + "。」" + strings.Repeat("い", 100) + "。"},
 		{
 			// The kind of text the API read as one sentence past the paragraph's end and the initials.
 			name: "paragraphs of sentences with initials",
@@ -214,6 +221,8 @@ func TestChunkTextLongInputs(t *testing.T) {
 					t.Errorf("chunk %d is not valid utf-8", i)
 				case strings.TrimSpace(chunk) != chunk:
 					t.Errorf("chunk %d is not trimmed", i)
+				case startsWithCloser(chunk):
+					t.Errorf("chunk %d begins with what closes the sentence before it: %q", i, chunk[:min(len(chunk), 20)])
 				case testCase.chunkEnd != "" && !strings.HasSuffix(chunk, testCase.chunkEnd):
 					t.Errorf("chunk %d ends mid-sentence: %q", i, chunk[max(len(chunk)-20, 0):])
 				}

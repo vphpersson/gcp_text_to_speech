@@ -212,6 +212,49 @@ func newClient(
 	), nil
 }
 
+// synthesizeThroughCache synthesizes the chunks into the output through a cache in cacheDir, so that a run that fails
+// partway pays, when run again, only for what it did not synthesize; once the output holds it all, the run's entries
+// are removed. A cache that cannot be had (no cacheDir, or one that cannot be made) costs only that: the run goes on
+// without one.
+func synthesizeThroughCache(
+	ctx context.Context,
+	client speechSynthesizer,
+	cacheDir string,
+	chunks []string,
+	out *output,
+	voice string,
+	languageCode string,
+	concurrency int,
+) error {
+	var cache *chunkCache
+	synthesizer := client
+	if cacheDir != "" {
+		if err := pruneCache(cacheDir, cacheMaxAge, time.Now()); err != nil {
+			slog.WarnContext(ctx, fmt.Sprintf("Could not prune the cache: %v", err))
+		}
+
+		var err error
+		if cache, err = newChunkCache(client, cacheDir); err != nil {
+			slog.WarnContext(ctx, fmt.Sprintf("Synthesizing without a cache: %v", err))
+			cache = nil
+		} else {
+			synthesizer = cache
+		}
+	}
+
+	if err := synthesize(ctx, synthesizer, chunks, out, voice, languageCode, concurrency); err != nil {
+		return fmt.Errorf("synthesize: %w", err)
+	}
+
+	if cache != nil {
+		if err := cache.forget(); err != nil {
+			slog.WarnContext(ctx, fmt.Sprintf("Could not remove the cached audio: %v", err))
+		}
+	}
+
+	return nil
+}
+
 func run(ctx context.Context, opts *options) error {
 	out, chunks, err := prepare(&opts.textFile, opts.outPath)
 	if err != nil {
@@ -232,23 +275,12 @@ func run(ctx context.Context, opts *options) error {
 
 	cacheDir, err := defaultCacheDir()
 	if err != nil {
-		return fmt.Errorf("default cache dir: %w", err)
-	}
-	if err := pruneCache(cacheDir, cacheMaxAge, time.Now()); err != nil {
-		slog.WarnContext(ctx, fmt.Sprintf("Could not prune the cache: %v", err))
-	}
-	cache, err := newChunkCache(client, cacheDir)
-	if err != nil {
-		return fmt.Errorf("new chunk cache: %w", err)
+		slog.WarnContext(ctx, fmt.Sprintf("Synthesizing without a cache: %v", err))
+		cacheDir = ""
 	}
 
-	if err := synthesize(ctx, cache, chunks, out, opts.voice, opts.languageCode, opts.concurrency); err != nil {
-		return fmt.Errorf("synthesize: %w", err)
-	}
-
-	// The output holds it all now.
-	if err := cache.forget(); err != nil {
-		slog.WarnContext(ctx, fmt.Sprintf("Could not remove the cached audio: %v", err))
+	if err := synthesizeThroughCache(ctx, client, cacheDir, chunks, out, opts.voice, opts.languageCode, opts.concurrency); err != nil {
+		return fmt.Errorf("synthesize through cache: %w", err)
 	}
 
 	return nil

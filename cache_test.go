@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -209,5 +210,100 @@ func TestPruneCache(t *testing.T) {
 
 	if err := pruneCache(filepath.Join(t.TempDir(), "missing"), cacheMaxAge, now); err != nil {
 		t.Errorf("a cache directory not made yet: %v", err)
+	}
+}
+
+// TestChunkCache_UntrustedEntries checks that an entry that cannot be trusted (left short by a crash, emptied,
+// damaged, or written before entries carried a checksum) is synthesized again rather than served.
+func TestChunkCache_UntrustedEntries(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name  string
+		spoil func(entry []byte) []byte
+	}{
+		{name: "cut short", spoil: func(entry []byte) []byte { return entry[:len(entry)/2] }},
+		{name: "empty", spoil: func([]byte) []byte { return nil }},
+		{name: "damaged", spoil: func(entry []byte) []byte { entry[0] ^= 0xff; return entry }},
+		{name: "without a checksum", spoil: func([]byte) []byte { return []byte("<chunk 0>") }},
+		{name: "a checksum of no audio", spoil: func([]byte) []byte { sum := sha256.Sum256(nil); return sum[:] }},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			first, err := newChunkCache(&fakeSynthesizer{}, dir)
+			if err != nil {
+				t.Fatalf("new chunk cache: %v", err)
+			}
+			if _, err := synthesizeChunks(context.Background(), first, letters(1), "v", "en-US", 1, time.Minute); err != nil {
+				t.Fatalf("first run: %v", err)
+			}
+			names := cacheEntries(t, dir)
+			if len(names) != 1 {
+				t.Fatalf("%d entries, want 1", len(names))
+			}
+			path := filepath.Join(dir, names[0])
+			entry, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if err := os.WriteFile(path, testCase.spoil(entry), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			client := &fakeSynthesizer{}
+			second, err := newChunkCache(client, dir)
+			if err != nil {
+				t.Fatalf("new chunk cache: %v", err)
+			}
+			audio, err := synthesizeChunks(context.Background(), second, letters(1), "v", "en-US", 1, time.Minute)
+			if err != nil {
+				t.Fatalf("second run: %v", err)
+			}
+			if !slices.EqualFunc(audio, spoken(letters(1)), slices.Equal) {
+				t.Errorf("audio = %q, want %q", audio, spoken(letters(1)))
+			}
+			if len(client.requests) != 1 {
+				t.Errorf("%d requests made, want the entry synthesized again", len(client.requests))
+			}
+		})
+	}
+}
+
+// TestChunkCache_ForgetsOnlyItsOwn checks that forget leaves the entries of other runs, such as one that failed and is
+// yet to be run again.
+func TestChunkCache_ForgetsOnlyItsOwn(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	failed, err := newChunkCache(&fakeSynthesizer{failOn: "other 1"}, dir)
+	if err != nil {
+		t.Fatalf("new chunk cache: %v", err)
+	}
+	if _, err := synthesizeChunks(context.Background(), failed, []string{"other 0", "other 1"}, "v", "en-US", 1, time.Minute); err == nil {
+		t.Fatal("expected the other run to fail")
+	}
+	others := cacheEntries(t, dir)
+	if len(others) != 1 {
+		t.Fatalf("%d entries from the other run, want 1", len(others))
+	}
+
+	cache, err := newChunkCache(&fakeSynthesizer{}, dir)
+	if err != nil {
+		t.Fatalf("new chunk cache: %v", err)
+	}
+	if _, err := synthesizeChunks(context.Background(), cache, letters(3), "v", "en-US", 2, time.Minute); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if err := cache.forget(); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+
+	if got := cacheEntries(t, dir); !slices.Equal(got, others) {
+		t.Errorf("the cache holds %q, want only the other run's %q", got, others)
 	}
 }

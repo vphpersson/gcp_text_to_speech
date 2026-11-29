@@ -426,3 +426,103 @@ func TestNewClient_StalledTokenEndpoint(t *testing.T) {
 		t.Errorf("took %s to give up", elapsed)
 	}
 }
+
+// TestSynthesizeThroughCache checks what is left in the cache after a run: nothing once the output holds the audio,
+// and what was synthesized when the run failed, at synthesis or at the output; and that a run without a cache goes on.
+func TestSynthesizeThroughCache(t *testing.T) {
+	t.Parallel()
+
+	chunks := letters(4)
+
+	testCases := []struct {
+		name string
+		// cacheDir returns the cache directory to give, in dir.
+		cacheDir func(t *testing.T, dir string) string
+		client   *fakeSynthesizer
+		// spoil makes the output's commit fail.
+		spoil       func(t *testing.T, out *output)
+		wantErr     bool
+		wantEntries int
+	}{
+		{
+			name:     "synthesized",
+			cacheDir: func(_ *testing.T, dir string) string { return filepath.Join(dir, "cache") },
+			client:   &fakeSynthesizer{},
+		},
+		{
+			name:        "a chunk refused",
+			cacheDir:    func(_ *testing.T, dir string) string { return filepath.Join(dir, "cache") },
+			client:      &fakeSynthesizer{failOn: "chunk 2"},
+			wantErr:     true,
+			wantEntries: 2,
+		},
+		{
+			name:     "the output failing",
+			cacheDir: func(_ *testing.T, dir string) string { return filepath.Join(dir, "cache") },
+			client:   &fakeSynthesizer{},
+			spoil: func(t *testing.T, out *output) {
+				if err := os.Remove(out.path); err != nil {
+					t.Fatalf("remove: %v", err)
+				}
+				if err := os.Mkdir(out.path, 0o700); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				writeFile(t, filepath.Join(out.path, "kept"), "kept")
+			},
+			wantErr:     true,
+			wantEntries: 4,
+		},
+		{
+			name:     "no cache",
+			cacheDir: func(*testing.T, string) string { return "" },
+			client:   &fakeSynthesizer{},
+		},
+		{
+			name: "a cache that cannot be made",
+			cacheDir: func(t *testing.T, dir string) string {
+				writeFile(t, filepath.Join(dir, "not-a-directory"), "")
+				return filepath.Join(dir, "not-a-directory", "cache")
+			},
+			client: &fakeSynthesizer{},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "in.txt"), "Hello.")
+			path := filepath.Join(dir, "out.mp3")
+			writeFile(t, path, "old audio")
+			cacheDir := testCase.cacheDir(t, dir)
+
+			out, err := prepareOutput(openFile(t, filepath.Join(dir, "in.txt")), path)
+			if err != nil {
+				t.Fatalf("prepare output: %v", err)
+			}
+			t.Cleanup(func() { _ = out.discard() })
+			if testCase.spoil != nil {
+				testCase.spoil(t, out)
+			}
+
+			err = synthesizeThroughCache(context.Background(), testCase.client, cacheDir, chunks, out, "v", "en-US", 1)
+			if (err != nil) != testCase.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, testCase.wantErr)
+			}
+
+			if !testCase.wantErr {
+				if got, want := readFile(t, path), "<chunk 0><chunk 1><chunk 2><chunk 3>"; got != want {
+					t.Errorf("the output holds %q, want %q", got, want)
+				}
+			}
+			if info, err := os.Stat(cacheDir); err == nil && info.IsDir() {
+				if got := len(cacheEntries(t, cacheDir)); got != testCase.wantEntries {
+					t.Errorf("%d entries left in the cache, want %d", got, testCase.wantEntries)
+				}
+			} else if testCase.wantEntries != 0 {
+				t.Errorf("no cache, want %d entries in it", testCase.wantEntries)
+			}
+		})
+	}
+}

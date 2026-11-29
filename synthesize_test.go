@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech"
@@ -45,6 +46,11 @@ func (f *fakeSynthesizer) SynthesizeSpeech(
 	request *text_to_speech.SynthesizeSpeechRequest,
 	_ ...fetch_config.Option,
 ) ([]byte, error) {
+	// As the real client does: a cancelled request is never sent.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	f.mu.Lock()
 	f.inFlight++
 	f.maxInFlight = max(f.maxInFlight, f.inFlight)
@@ -142,7 +148,11 @@ func TestSynthesizeChunks(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := synthesizeChunks(context.Background(), testCase.client, testCase.chunks, "en-US-Chirp3-HD-Orus", "en-US", testCase.concurrency, time.Minute)
+			var got [][]byte
+			var err error
+			synctest.Test(t, func(*testing.T) {
+				got, err = synthesizeChunks(context.Background(), testCase.client, testCase.chunks, "en-US-Chirp3-HD-Orus", "en-US", testCase.concurrency, time.Minute)
+			})
 			switch {
 			case testCase.wantEmpty:
 				if _, ok := errors.AsType[*empty_error.Error](err); !ok {
@@ -261,7 +271,7 @@ func TestSynthesizeChunks_ChunkTimeout(t *testing.T) {
 		chunkTimeout time.Duration
 		wantIs       error
 	}{
-		{name: "a chunk taking longer", chunkTimeout: 20 * time.Millisecond, wantIs: context.DeadlineExceeded},
+		{name: "a chunk taking longer", chunkTimeout: time.Minute, wantIs: context.DeadlineExceeded},
 		{name: "no timeout", chunkTimeout: 0, wantIs: altshiftErrors.ErrValidationError},
 	}
 
@@ -269,38 +279,45 @@ func TestSynthesizeChunks_ChunkTimeout(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := &fakeSynthesizer{delay: time.Minute}
-			start := time.Now()
-			_, err := synthesizeChunks(context.Background(), client, letters(2), "v", "en-US", 2, testCase.chunkTimeout)
-			if !errors.Is(err, testCase.wantIs) {
-				t.Errorf("err = %v, want %v", err, testCase.wantIs)
-			}
-			if elapsed := time.Since(start); elapsed > 10*time.Second {
-				t.Errorf("took %s", elapsed)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				client := &fakeSynthesizer{delay: time.Hour}
+				start := time.Now()
+				_, err := synthesizeChunks(context.Background(), client, letters(2), "v", "en-US", 2, testCase.chunkTimeout)
+				if !errors.Is(err, testCase.wantIs) {
+					t.Errorf("err = %v, want %v", err, testCase.wantIs)
+				}
+				if elapsed := time.Since(start); elapsed > time.Minute {
+					t.Errorf("took %s", elapsed)
+				}
+			})
 		})
 	}
 }
 
-// TestSynthesizeChunks_FailureLetsInFlightFinish checks that a chunk refused stops any more from being started, but
-// lets those in flight finish, which are paid for either way.
-func TestSynthesizeChunks_FailureLetsInFlightFinish(t *testing.T) {
+// TestSynthesizeChunks_FailureCancelsTheRest checks that a chunk refused cancels the chunks in flight beside it and
+// starts no more. It runs in a synctest bubble, so the requests' delays take no real time and their order is settled.
+func TestSynthesizeChunks_FailureCancelsTheRest(t *testing.T) {
 	t.Parallel()
 
-	// Chunk 1 is refused once chunks 0 and 2 are in flight beside it.
-	client := &fakeSynthesizer{failOn: "chunk 1", failWhenInFlight: 3, delay: 50 * time.Millisecond}
-	_, err := synthesizeChunks(context.Background(), client, letters(10), "v", "en-US", 3, time.Minute)
-	if !errors.Is(err, errSynthesis) {
-		t.Fatalf("err = %v, want %v", err, errSynthesis)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// Chunk 1 is refused once chunks 0 and 2 are in flight beside it; they would take a minute.
+		client := &fakeSynthesizer{failOn: "chunk 1", failWhenInFlight: 3, delay: time.Minute}
+		start := time.Now()
+		_, err := synthesizeChunks(context.Background(), client, letters(10), "v", "en-US", 3, time.Hour)
+		if !errors.Is(err, errSynthesis) {
+			t.Fatalf("err = %v, want %v", err, errSynthesis)
+		}
 
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	completed := slices.Sorted(slices.Values(client.completed))
-	if !slices.Equal(completed, []string{"chunk 0", "chunk 2"}) {
-		t.Errorf("completed %q, want the chunks in flight", completed)
-	}
-	if len(client.requests) != 3 {
-		t.Errorf("%d requests made, want the 3 started before the refusal", len(client.requests))
-	}
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		if len(client.completed) != 0 {
+			t.Errorf("completed %q, want the chunks in flight cancelled", client.completed)
+		}
+		if len(client.requests) != 3 {
+			t.Errorf("%d requests made, want the 3 started before the refusal", len(client.requests))
+		}
+		if elapsed := time.Since(start); elapsed >= time.Minute {
+			t.Errorf("took %s: the chunks in flight were waited for", elapsed)
+		}
+	})
 }

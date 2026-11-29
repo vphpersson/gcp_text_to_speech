@@ -90,11 +90,9 @@ func trimmedEnd(text string, start int, end int) int {
 
 // sentenceSpans splits text into its sentences, each span running from the sentence's first rune that is not a space
 // to where the next one starts. A sentence ends after a terminator, and any terminators and closers following it, when a
-// space or the end of the text comes next (a full-width terminator needs none). Chunks are packed with them, so that a
-// chunk ends where a sentence does.
-//
-// Only punctuation ends one: a heading, or lines of verse, separated by blank lines but not punctuated, go with the
-// sentence after them.
+// space or the end of the text comes next (a full-width terminator needs none); a blank line ends one too. Chunks are
+// packed with them, so that a chunk ends where a sentence or a paragraph does, where a pause belongs. What the API
+// counts as a sentence is another matter, which maxChunkBytes settles.
 func sentenceSpans(text string) [][2]int {
 	var spans [][2]int
 	start := skipSpace(text, 0)
@@ -120,6 +118,19 @@ func sentenceSpans(text string) [][2]int {
 				start = next
 			}
 			i = next
+		case r == '\n':
+			j := i + size
+			for j < len(text) && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r') {
+				j++
+			}
+			if j < len(text) && text[j] == '\n' {
+				next := skipSpace(text, j)
+				spans = append(spans, [2]int{start, next})
+				start = next
+				i = next
+				continue
+			}
+			i += size
 		default:
 			i += size
 		}

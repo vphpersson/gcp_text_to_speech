@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/altshiftab/utils_go/pkg/cloud/google_api"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
 	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
 	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config/retry_config"
 	"github.com/altshiftab/utils_go/pkg/log/error_logger"
@@ -30,105 +34,33 @@ const (
 	defaultLanguageCode = "en-US"
 	defaultConcurrency  = 8
 
-	// requestTimeout bounds one attempt at a request; a full chunk takes Chirp 3 HD a while to speak.
-	requestTimeout = 5 * time.Minute
+	// requestTimeout bounds one attempt at synthesizing a chunk, which takes Chirp 3 HD a while for a full one.
+	requestTimeout = 3 * time.Minute
+	// chunkTimeout bounds all the attempts at a chunk together.
+	chunkTimeout = 10 * time.Minute
+	// tokenTimeout bounds a request for a token, which the token endpoint answers at once or not at all.
+	tokenTimeout = 30 * time.Second
+	// retryBaseDelay is the first wait before an attempt is made again, doubling with each one after it.
+	retryBaseDelay = 2 * time.Second
 )
 
-// prepare settles the path to write the audio to and reads the text into chunks, so that nothing is synthesized, and
-// paid for, by a run that could not finish.
-func prepare(textFile *os.File, outPath string) (string, []string, error) {
-	path, err := outputPath(textFile, outPath)
-	if err != nil {
-		return "", nil, fmt.Errorf("output path: %w", err)
-	}
-
-	textBytes, err := io.ReadAll(textFile)
-	if err != nil {
-		return "", nil, altshiftErrors.NewWithTrace(fmt.Errorf("io read all: %w", err))
-	}
-	if !utf8.Valid(textBytes) {
-		return "", nil, altshiftErrors.NewWithTrace(
-			fmt.Errorf("%w: the text is not utf-8", altshiftErrors.ErrValidationError),
-		)
-	}
-
-	chunks := chunkText(string(textBytes), maxChunkBytes, maxSentenceBytes)
-	if len(chunks) == 0 {
-		return "", nil, altshiftErrors.NewWithTrace(empty_error.New("text"))
-	}
-
-	return path, chunks, nil
+type options struct {
+	textFile     os.File
+	outPath      string
+	voice        string
+	languageCode string
+	concurrency  int
 }
 
-// synthesize synthesizes the chunks and writes their audio, in order, to path.
-func synthesize(
-	ctx context.Context,
-	client speechSynthesizer,
-	chunks []string,
-	path string,
-	voice string,
-	languageCode string,
-	concurrency int,
-) error {
-	audio, err := synthesizeChunks(ctx, client, chunks, voice, languageCode, concurrency)
-	if err != nil {
-		return fmt.Errorf("synthesize chunks: %w", err)
-	}
-
-	if err := writeAudio(path, audio); err != nil {
-		return fmt.Errorf("write audio: %w", err)
-	}
-
-	return nil
-}
-
-// newClient makes a Text-to-Speech client on the application default credentials. A request refused for exceeding
-// the per-minute quota, or failing on Google's side, is tried again after a while, rather than failing the run.
-func newClient(ctx context.Context) (*text_to_speech.Client, error) {
-	source, err := altshiftGcp.NewClient().FindDefaultCredentials(ctx, []string{text_to_speech.Scope})
-	if err != nil {
-		return nil, fmt.Errorf("find default credentials: %w", err)
-	}
-
-	// A credential that cannot be refreshed (a lapsed reauthentication, say) fails every request alike, and the
-	// transport reports that as the network failing, which is retried: try it once, before anything is sent.
-	if _, err := source.Token(); err != nil {
-		return nil, fmt.Errorf("token: %w", err)
-	}
-
-	return text_to_speech.NewClient(
-		text_to_speech_config.WithFetchOptions(
-			fetch_config.WithHttpClient(&http.Client{Transport: &transport.Transport{Source: source}, Timeout: requestTimeout}),
-			fetch_config.WithRetryConfig(
-				retry_config.New(
-					retry_config.WithCount(6),
-					retry_config.WithBaseDelay(2*time.Second),
-					retry_config.WithMaximumWaitTime(90*time.Second),
-					retry_config.WithResponseChecker(google_api.RetryResponseChecker),
-				),
-			),
-		),
-	), nil
-}
-
-func main() {
-	logger := error_logger.New(slog.NewJSONHandler(os.Stderr, nil))
-	slog.SetDefault(logger.Logger)
-
-	var textFile os.File
-	var outPath string
-	var voice string
-	var languageCode string
-	var concurrency int
-
-	argumentParser := argument_parser.Parser{
+func newParser(opts *options) *argument_parser.Parser {
+	return &argument_parser.Parser{
 		Options: []option.Option{
 			option.NewFileOption(
 				't',
 				"text",
 				"The path of a file of text.",
 				true,
-				&textFile,
+				&opts.textFile,
 			),
 			option.WithMetavar(
 				option.NewStringOption(
@@ -136,51 +68,201 @@ func main() {
 					"out",
 					"The path of the MP3 file to write, which is replaced only once all of the text is synthesized.",
 					true,
-					&outPath,
+					&opts.outPath,
 				),
 				"FILE",
 			),
 			option.WithDefault(
-				option.NewStringOption('v', "voice", "The voice to use.", false, &voice),
+				option.NewStringOption('v', "voice", "The voice to use.", false, &opts.voice),
 				defaultVoice,
 			),
 			option.WithDefault(
-				option.NewStringOption('l', "language-code", "The language code of the voice.", false, &languageCode),
+				option.NewStringOption('l', "language-code", "The language code of the voice.", false, &opts.languageCode),
 				defaultLanguageCode,
 			),
 			option.WithDefault(
-				option.NewIntOption('c', "concurrency", "The most chunks to synthesize at once.", false, &concurrency),
+				option.NewIntOption('c', "concurrency", "The most chunks to synthesize at once.", false, &opts.concurrency),
 				strconv.Itoa(defaultConcurrency),
 			),
 		},
 	}
+}
 
+// prepare reads the text into chunks and makes the output ready, so that nothing is synthesized, and paid for, by a
+// run that could not finish.
+func prepare(textFile *os.File, outPath string) (*output, []string, error) {
+	out, err := prepareOutput(textFile, outPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("prepare output: %w", err)
+	}
+
+	chunks, err := readChunks(textFile)
+	if err != nil {
+		return nil, nil, errors.Join(err, out.discard())
+	}
+
+	return out, chunks, nil
+}
+
+func readChunks(textFile *os.File) ([]string, error) {
+	textBytes, err := io.ReadAll(textFile)
+	if err != nil {
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("io read all: %w", err))
+	}
+	if !utf8.Valid(textBytes) {
+		return nil, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: the text is not utf-8", altshiftErrors.ErrValidationError),
+		)
+	}
+
+	chunks := chunkText(string(textBytes), maxChunkBytes, maxSentenceBytes)
+	if len(chunks) == 0 {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("text"))
+	}
+
+	return chunks, nil
+}
+
+// synthesize synthesizes the chunks and writes their audio, in order, to the output.
+func synthesize(
+	ctx context.Context,
+	client speechSynthesizer,
+	chunks []string,
+	out *output,
+	voice string,
+	languageCode string,
+	concurrency int,
+) error {
+	audio, err := synthesizeChunks(ctx, client, chunks, voice, languageCode, concurrency, chunkTimeout)
+	if err != nil {
+		return fmt.Errorf("synthesize chunks: %w", err)
+	}
+
+	if err := out.commit(ctx, audio); err != nil {
+		return fmt.Errorf("output commit: %w", err)
+	}
+
+	return nil
+}
+
+// clientSettings are the limits a client works within.
+type clientSettings struct {
+	// retry says which failed requests to make again, and how long to wait first.
+	retry *retry_config.Config
+	// tokenTimeout bounds a request for a token.
+	tokenTimeout time.Duration
+	// requestTimeout bounds one attempt at a request.
+	requestTimeout time.Duration
+}
+
+// newClientSettings tries again a request refused for exceeding the per-minute quota, or failing on Google's side or on
+// the way there, but not one whose credential the token endpoint refused, which every attempt would meet alike.
+func newClientSettings(retryBaseDelay time.Duration, tokenTimeout time.Duration, requestTimeout time.Duration) *clientSettings {
+	return &clientSettings{
+		retry: retry_config.New(
+			retry_config.WithCount(5),
+			retry_config.WithBaseDelay(retryBaseDelay),
+			retry_config.WithMaximumWaitTime(90*time.Second),
+			retry_config.WithResponseChecker(google_api.RetryResponseChecker),
+		),
+		tokenTimeout:   tokenTimeout,
+		requestTimeout: requestTimeout,
+	}
+}
+
+// newClient makes a Text-to-Speech client on the application default credentials that gcpClient finds.
+func newClient(
+	ctx context.Context,
+	gcpClient *altshiftGcp.Client,
+	settings *clientSettings,
+	options ...text_to_speech_config.Option,
+) (*text_to_speech.Client, error) {
+	if gcpClient == nil {
+		return nil, altshiftErrors.NewWithTrace(nil_error.New("gcp client"))
+	}
+	if settings == nil {
+		return nil, altshiftErrors.NewWithTrace(nil_error.New("client settings"))
+	}
+
+	source, err := gcpClient.FindDefaultCredentials(
+		ctx,
+		[]string{text_to_speech.Scope},
+		fetch_config.WithHttpClient(&http.Client{Timeout: settings.tokenTimeout}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("find default credentials: %w", err)
+	}
+
+	// A credential that cannot be refreshed (one awaiting reauthentication, say) is better found out before anything
+	// is sent.
+	if _, err := source.Token(); err != nil {
+		return nil, fmt.Errorf("token: %w", err)
+	}
+
+	return text_to_speech.NewClient(
+		append(
+			[]text_to_speech_config.Option{
+				text_to_speech_config.WithFetchOptions(
+					fetch_config.WithHttpClient(&http.Client{Transport: &transport.Transport{Source: source}, Timeout: settings.requestTimeout}),
+					fetch_config.WithRetryConfig(settings.retry),
+				),
+			},
+			options...,
+		)...,
+	), nil
+}
+
+func run(ctx context.Context, opts *options) error {
+	out, chunks, err := prepare(&opts.textFile, opts.outPath)
+	if err != nil {
+		return fmt.Errorf("prepare: %w", err)
+	}
+	defer func() {
+		if err := out.discard(); err != nil {
+			slog.ErrorContext(ctx, fmt.Sprintf("An error occurred when discarding the output: %v", err))
+		}
+	}()
+
+	slog.InfoContext(ctx, fmt.Sprintf("Created %d chunks.", len(chunks)))
+
+	client, err := newClient(ctx, altshiftGcp.NewClient(), newClientSettings(retryBaseDelay, tokenTimeout, requestTimeout))
+	if err != nil {
+		return fmt.Errorf("new client: %w", err)
+	}
+
+	if err := synthesize(ctx, client, chunks, out, opts.voice, opts.languageCode, opts.concurrency); err != nil {
+		return fmt.Errorf("synthesize: %w", err)
+	}
+
+	return nil
+}
+
+func main() {
+	logger := error_logger.New(slog.NewJSONHandler(os.Stderr, nil))
+	slog.SetDefault(logger.Logger)
+
+	var opts options
+	argumentParser := newParser(&opts)
 	if err := argumentParser.Validate(); err != nil {
 		logger.FatalWithExitingMessage("An error occurred when validating the argument parser.", err)
 	}
 	argumentParser.ParseOrExit()
 
-	defer func() {
-		if err := textFile.Close(); err != nil {
-			logger.Error("An error occurred when closing the text file.", err)
-		}
+	// Ctrl-C cancels the requests in flight and leaves the output as it was; a second one ends the program at once.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
 	}()
 
-	path, chunks, err := prepare(&textFile, outPath)
-	if err != nil {
-		logger.FatalWithExitingMessage("An error occurred when preparing the text.", err)
+	err := run(ctx, &opts)
+	stop()
+
+	if closeErr := opts.textFile.Close(); closeErr != nil {
+		logger.Error("An error occurred when closing the text file.", closeErr)
 	}
 
-	logger.Info(fmt.Sprintf("Created %d chunks.", len(chunks)))
-
-	ctx := context.Background()
-
-	client, err := newClient(ctx)
 	if err != nil {
-		logger.FatalWithExitingMessage("An error occurred when making the text to speech client.", err)
-	}
-
-	if err := synthesize(ctx, client, chunks, path, voice, languageCode, concurrency); err != nil {
 		logger.FatalWithExitingMessage("An error occurred when synthesizing the text.", err)
 	}
 }

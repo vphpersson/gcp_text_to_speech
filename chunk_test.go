@@ -27,8 +27,8 @@ func TestSentenceSpans(t *testing.T) {
 		{name: "a run of terminators", text: "Wait... What?! No.", expected: []string{"Wait... ", "What?! ", "No."}},
 		{name: "full-width terminators", text: "今日は。明日は！", expected: []string{"今日は。", "明日は！"}},
 		{name: "a full-width closer", text: "「はい。」次", expected: []string{"「はい。」", "次"}},
-		{name: "a blank line", text: "No stop here\n\nNext line", expected: []string{"No stop here\n\n", "Next line"}},
-		{name: "a blank line holding spaces", text: "One\n  \r\nTwo", expected: []string{"One\n  \r\n", "Two"}},
+		{name: "a blank line ends no sentence", text: "Chapter One\n\nIt began.", expected: []string{"Chapter One\n\nIt began."}},
+		{name: "a blank line after a full stop", text: "One.\n\nTwo.", expected: []string{"One.\n\n", "Two."}},
 		{name: "a single line break", text: "No stop\nhere", expected: []string{"No stop\nhere"}},
 	}
 
@@ -87,6 +87,20 @@ func TestChunkText(t *testing.T) {
 			maxChunk:    100,
 			maxSentence: 10,
 			expected:    []string{"aaaa bbbb", "cccc. Next."},
+		},
+		{
+			name:        "a closing quote stays with its full stop",
+			text:        strings.Repeat("a", 20) + `." bbbbbbbbb.`,
+			maxChunk:    100,
+			maxSentence: 21,
+			expected:    []string{strings.Repeat("a", 20), `." bbbbbbbbb.`},
+		},
+		{
+			name:        "a heading is read with the sentence after it",
+			text:        "Title\n\naaaa bbbb cccc.",
+			maxChunk:    100,
+			maxSentence: 10,
+			expected:    []string{"Title", "aaaa bbbb", "cccc."},
 		},
 		{
 			name:        "a clause break before a later space",
@@ -154,6 +168,32 @@ func withoutSpace(text string) string {
 	}, text)
 }
 
+// longestUnpunctuated returns the most bytes of chunk, spaces aside at either end, that no terminator ends: the longest
+// sentence the API can find in it, whatever it makes of spaces and line breaks. The closers after a terminator belong to
+// the sentence it ends. It reads the text on its own, rather than through sentenceSpans, so as not to share its
+// mistakes.
+func longestUnpunctuated(chunk string) int {
+	longest := 0
+	start := 0
+	runes := []rune(chunk)
+	offset := 0
+	for i := 0; i < len(runes); i++ {
+		size := utf8.RuneLen(runes[i])
+		offset += size
+		if !isTerminator(runes[i]) {
+			continue
+		}
+		for i+1 < len(runes) && (isTerminator(runes[i+1]) || isCloser(runes[i+1])) {
+			i++
+			offset += utf8.RuneLen(runes[i])
+		}
+		longest = max(longest, len(strings.TrimSpace(chunk[start:offset])))
+		start = offset
+	}
+
+	return max(longest, len(strings.TrimSpace(chunk[start:])))
+}
+
 // TestChunkTextLongInputs checks, on texts of the size a book is chunked at, what every chunking must keep: chunks the
 // API takes (non-empty, trimmed, valid UTF-8, under both limits), with nothing of the text lost or reordered.
 func TestChunkTextLongInputs(t *testing.T) {
@@ -179,6 +219,10 @@ func TestChunkTextLongInputs(t *testing.T) {
 			fieldOk: func(field string) bool { return field == "abcdefghij" },
 		},
 		{name: "one very long sentence", text: strings.Repeat("word ", 1000) + "end.", fieldOk: word},
+		{name: "a heading before a long sentence", text: "Chapter One\n\n" + strings.Repeat("word ", 300) + "end.", fieldOk: func(field string) bool { return word(field) || field == "Chapter" || field == "One" }},
+		{name: "unpunctuated lines between blank lines", text: strings.Repeat(strings.Repeat("x", 79)+"\n\n", 30)},
+		{name: "a long sentence ending in a quote", text: strings.Repeat("a", 899) + `." ` + strings.Repeat("b", 899) + "."},
+		{name: "a long full-width sentence ending in a closer", text: strings.Repeat("あ", 299) + "。」" + strings.Repeat("い", 299) + "。"},
 		{name: "many leading spaces", text: strings.Repeat(" ", 5000) + "Hello."},
 		{name: "a space before a long token", text: " " + strings.Repeat("x", 5000)},
 	}
@@ -206,10 +250,8 @@ func TestChunkTextLongInputs(t *testing.T) {
 					t.Errorf("chunk %d ends mid-sentence: %q", i, chunk[max(len(chunk)-20, 0):])
 				}
 
-				for _, span := range sentenceSpans(chunk) {
-					if sentence := strings.TrimSpace(chunk[span[0]:span[1]]); len(sentence) > maxSentenceBytes {
-						t.Errorf("chunk %d has a sentence of %d bytes", i, len(sentence))
-					}
+				if longest := longestUnpunctuated(chunk); longest > maxSentenceBytes {
+					t.Errorf("chunk %d has %d bytes without a sentence's end", i, longest)
 				}
 			}
 

@@ -93,7 +93,11 @@ func trimmedEnd(text string, start int, end int) int {
 
 // sentenceSpans splits text into its sentences, each span running from the sentence's first rune that is not a space
 // to where the next one starts. A sentence ends after a terminator, and any terminators and closers following it, when a
-// space or the end of the text comes next (a full-width terminator needs none); a blank line ends one too.
+// space or the end of the text comes next (a full-width terminator needs none).
+//
+// Only punctuation ends one, as the API's refusal of long sentences ("split them up with sentence ending punctuation")
+// implies its own reading does: a heading, or lines of verse, separated by blank lines but not punctuated are one
+// sentence to it, and are measured as one here.
 func sentenceSpans(text string) [][2]int {
 	var spans [][2]int
 	start := skipSpace(text, 0)
@@ -119,19 +123,6 @@ func sentenceSpans(text string) [][2]int {
 				start = next
 			}
 			i = next
-		case r == '\n':
-			j := i + size
-			for j < len(text) && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r') {
-				j++
-			}
-			if j < len(text) && text[j] == '\n' {
-				next := skipSpace(text, j)
-				spans = append(spans, [2]int{start, next})
-				start = next
-				i = next
-				continue
-			}
-			i += size
 		default:
 			i += size
 		}
@@ -174,14 +165,33 @@ func breakPoint(window string) int {
 	return max(newline, clause, space)
 }
 
+// tailStart returns where the run of terminators and closers that ends text[start:end] begins: end when there is none.
+func tailStart(text string, start int, end int) int {
+	for end > start {
+		r, size := utf8.DecodeLastRuneInString(text[start:end])
+		if !isTerminator(r) && !isCloser(r) {
+			break
+		}
+		end -= size
+	}
+	return end
+}
+
 // splitSentence splits the sentence text[start:end], which starts and ends with a rune that is not a space, into pieces
-// of at most limit bytes, each but the last open. Every cut falls between runes, and each piece holds at least one.
+// of at most limit bytes, each but the last open. Every cut falls between runes, and each piece holds at least one. No
+// cut falls inside the punctuation that ends the sentence: a closing quote cut from its full stop would begin the next
+// piece, and be read with the sentence after it as one.
 func splitSentence(text string, start int, end int, limit int) []*piece {
+	tail := tailStart(text, start, end)
+
 	var pieces []*piece
 	for end-start > limit {
 		cut := start + max(limit, 0)
 		for cut > start && !utf8.RuneStart(text[cut]) {
 			cut--
+		}
+		if cut > tail && tail > start {
+			cut = tail
 		}
 		if cut == start {
 			_, size := utf8.DecodeRuneInString(text[start:])

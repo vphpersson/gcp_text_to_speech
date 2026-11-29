@@ -1,4 +1,4 @@
-github.com/altshiftab/utils_go v1.141.0 h1:rhezFmZqJx+m4eABF9WX4/tJX2IxQcGwzLKnq1mdyc4=
-github.com/altshiftab/utils_go v1.141.0/go.mod h1:lNBqVAWMIhIISNz0pOQnsqRsCPg6S50Q62GH6slGBOk=
+github.com/altshiftab/utils_go v1.142.0 h1:jpl/JvgdIGw54yYPTrFmSlbQwLzoBPs6dRx+uZ0P4zc=
+github.com/altshiftab/utils_go v1.142.0/go.mod h1:lNBqVAWMIhIISNz0pOQnsqRsCPg6S50Q62GH6slGBOk=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
 golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=

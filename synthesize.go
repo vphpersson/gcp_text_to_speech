@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -18,7 +19,8 @@ type speechSynthesizer interface {
 }
 
 // synthesizeChunks synthesizes each chunk as MP3, at most concurrency at a time, and returns their audio in the chunks'
-// order. Any chunk failing fails them all, the audio of the others being of no use without it.
+// order. Any chunk failing fails them all, the audio of the others being of no use without it. A chunk has
+// chunkTimeout for all its attempts together.
 func synthesizeChunks(
 	ctx context.Context,
 	client speechSynthesizer,
@@ -26,6 +28,7 @@ func synthesizeChunks(
 	voice string,
 	languageCode string,
 	concurrency int,
+	chunkTimeout time.Duration,
 ) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -43,6 +46,12 @@ func synthesizeChunks(
 	if concurrency < 1 {
 		return nil, altshiftErrors.NewWithTrace(
 			fmt.Errorf("%w: the concurrency is %d, and must be at least 1", altshiftErrors.ErrValidationError, concurrency),
+		)
+	}
+
+	if chunkTimeout <= 0 {
+		return nil, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: the chunk timeout is %s, and must be positive", altshiftErrors.ErrValidationError, chunkTimeout),
 		)
 	}
 
@@ -68,7 +77,10 @@ func synthesizeChunks(
 					AudioConfig: &text_to_speech.AudioConfig{AudioEncoding: text_to_speech.AudioEncodingMp3},
 				}
 
-				content, err := client.SynthesizeSpeech(errGroupCtx, request)
+				chunkCtx, cancel := context.WithTimeout(errGroupCtx, chunkTimeout)
+				defer cancel()
+
+				content, err := client.SynthesizeSpeech(chunkCtx, request)
 				if err != nil {
 					return altshiftErrors.New(
 						fmt.Errorf("text to speech synthesize speech: %w", err),

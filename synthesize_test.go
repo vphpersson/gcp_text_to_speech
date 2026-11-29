@@ -126,7 +126,7 @@ func TestSynthesizeChunks(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := synthesizeChunks(context.Background(), testCase.client, testCase.chunks, "en-US-Chirp3-HD-Orus", "en-US", testCase.concurrency)
+			got, err := synthesizeChunks(context.Background(), testCase.client, testCase.chunks, "en-US-Chirp3-HD-Orus", "en-US", testCase.concurrency, time.Minute)
 			switch {
 			case testCase.wantEmpty:
 				if _, ok := errors.AsType[*empty_error.Error](err); !ok {
@@ -154,7 +154,7 @@ func TestSynthesizeChunks_Request(t *testing.T) {
 	t.Parallel()
 
 	client := &fakeSynthesizer{}
-	if _, err := synthesizeChunks(context.Background(), client, []string{"Hello."}, "sv-SE-Chirp3-HD-Achird", "sv-SE", 1); err != nil {
+	if _, err := synthesizeChunks(context.Background(), client, []string{"Hello."}, "sv-SE-Chirp3-HD-Achird", "sv-SE", 1, time.Minute); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -188,7 +188,7 @@ func TestSynthesizeChunks_InvalidArguments(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := synthesizeChunks(context.Background(), testCase.client, []string{"Hello."}, testCase.voice, testCase.languageCode, 1)
+			_, err := synthesizeChunks(context.Background(), testCase.client, []string{"Hello."}, testCase.voice, testCase.languageCode, 1, time.Minute)
 			_, isNil := errors.AsType[*nil_error.Error](err)
 			_, isEmpty := errors.AsType[*empty_error.Error](err)
 			if !isNil && !isEmpty {
@@ -208,7 +208,7 @@ func TestSynthesizeChunks_Cancelled(t *testing.T) {
 		cancel()
 
 		client := &fakeSynthesizer{}
-		if _, err := synthesizeChunks(ctx, client, letters(3), "v", "en-US", 1); !errors.Is(err, context.Canceled) {
+		if _, err := synthesizeChunks(ctx, client, letters(3), "v", "en-US", 1, time.Minute); !errors.Is(err, context.Canceled) {
 			t.Errorf("err = %v, want context.Canceled", err)
 		}
 		if len(client.requests) != 0 {
@@ -227,7 +227,7 @@ func TestSynthesizeChunks_Cancelled(t *testing.T) {
 		var once sync.Once
 		client := &fakeSynthesizer{onCall: func() { once.Do(cancel) }}
 
-		audio, err := synthesizeChunks(ctx, client, letters(5), "v", "en-US", 1)
+		audio, err := synthesizeChunks(ctx, client, letters(5), "v", "en-US", 1, time.Minute)
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("err = %v, want context.Canceled", err)
 		}
@@ -235,4 +235,33 @@ func TestSynthesizeChunks_Cancelled(t *testing.T) {
 			t.Errorf("audio = %q, want none", audio)
 		}
 	})
+}
+
+func TestSynthesizeChunks_ChunkTimeout(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		chunkTimeout time.Duration
+		wantIs       error
+	}{
+		{name: "a chunk taking longer", chunkTimeout: 20 * time.Millisecond, wantIs: context.DeadlineExceeded},
+		{name: "no timeout", chunkTimeout: 0, wantIs: altshiftErrors.ErrValidationError},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := &fakeSynthesizer{delay: time.Minute}
+			start := time.Now()
+			_, err := synthesizeChunks(context.Background(), client, letters(2), "v", "en-US", 2, testCase.chunkTimeout)
+			if !errors.Is(err, testCase.wantIs) {
+				t.Errorf("err = %v, want %v", err, testCase.wantIs)
+			}
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("took %s", elapsed)
+			}
+		})
+	}
 }

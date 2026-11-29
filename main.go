@@ -2,139 +2,113 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	argument_parser "github.com/altshiftab/utils_go/pkg/cli/argument_parser"
-	"github.com/altshiftab/utils_go/pkg/cli/argument_parser/option"
-	altshiftContext "github.com/altshiftab/utils_go/pkg/context"
-	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
-	"github.com/altshiftab/utils_go/pkg/log/error_logger"
-	"golang.org/x/sync/errgroup"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
-	"strings"
+	"strconv"
+	"time"
+	"unicode/utf8"
 
-	texttospeech "cloud.google.com/go/texttospeech/apiv1"
-	"cloud.google.com/go/texttospeech/apiv1/texttospeechpb"
+	argument_parser "github.com/altshiftab/utils_go/pkg/cli/argument_parser"
+	"github.com/altshiftab/utils_go/pkg/cli/argument_parser/option"
+	altshiftGcp "github.com/altshiftab/utils_go/pkg/cloud/gcp"
+	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech"
+	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech/text_to_speech_config"
+	"github.com/altshiftab/utils_go/pkg/cloud/google_api"
+	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
+	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config/retry_config"
+	"github.com/altshiftab/utils_go/pkg/log/error_logger"
+	"github.com/altshiftab/utils_go/pkg/oauth2/types/transport"
 )
 
-var (
-	ErrNilFile           = errors.New("nil file")
-	ErrEmptyVoice        = errors.New("empty voice")
-	ErrEmptyLanguageCode = errors.New("empty language code")
+const (
+	defaultVoice        = "en-US-Chirp3-HD-Orus"
+	defaultLanguageCode = "en-US"
+	defaultConcurrency  = 8
+
+	// requestTimeout bounds one attempt at a request; a full chunk takes Chirp 3 HD a while to speak.
+	requestTimeout = 5 * time.Minute
 )
 
-func synthesizeChunks(
-	ctx context.Context,
-	chunks []string,
-	voice string,
-	languageCode string,
-) ([][]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	if voice == "" {
-		return nil, altshiftErrors.NewWithTrace(ErrEmptyVoice)
-	}
-
-	if languageCode == "" {
-		return nil, altshiftErrors.NewWithTrace(ErrEmptyLanguageCode)
-	}
-
-	if len(chunks) == 0 {
-		return nil, nil
-	}
-
-	client, err := texttospeech.NewClient(ctx)
+// prepare settles the path to write the audio to and reads the text into chunks, so that nothing is synthesized, and
+// paid for, by a run that could not finish.
+func prepare(textFile *os.File, outPath string) (string, []string, error) {
+	path, err := outputPath(textFile, outPath)
 	if err != nil {
-		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("text to speech new client: %w", err))
-	}
-	defer func() {
-		if err := client.Close(); err != nil {
-			slog.ErrorContext(
-				altshiftContext.WithError(ctx, fmt.Errorf("text to speech client close: %w", err)),
-				"An error occurred when closing the TTS client.",
-			)
-		}
-	}()
-
-	chunkMap := make([][]byte, len(chunks))
-
-	errGroup, errGroupCtx := errgroup.WithContext(ctx)
-
-	for i, chunk := range chunks {
-		if err := errGroupCtx.Err(); err != nil {
-			break
-		}
-
-		errGroup.Go(
-			func() error {
-				request := &texttospeechpb.SynthesizeSpeechRequest{
-					Input: &texttospeechpb.SynthesisInput{
-						InputSource: &texttospeechpb.SynthesisInput_Text{Text: chunk},
-					},
-					Voice: &texttospeechpb.VoiceSelectionParams{
-						LanguageCode: languageCode,
-						Name:         voice,
-					},
-					AudioConfig: &texttospeechpb.AudioConfig{
-						AudioEncoding: texttospeechpb.AudioEncoding_MP3,
-					},
-				}
-
-				response, err := client.SynthesizeSpeech(errGroupCtx, request)
-				if err != nil {
-					return altshiftErrors.NewWithTrace(
-						fmt.Errorf("text to speech synthesize speech: %w", err),
-						chunk, languageCode, voice,
-					)
-				}
-
-				chunkMap[i] = response.AudioContent
-
-				slog.Info(fmt.Sprintf("Sythesized chunk #%d.", i))
-
-				return nil
-			},
-		)
-	}
-
-	if err := errGroup.Wait(); err != nil {
-		return nil, fmt.Errorf("err group wait: %w", err)
-	}
-
-	return chunkMap, nil
-}
-
-func chunkText(input string, size int) []string {
-	var chunks []string
-	for len(input) > size {
-		split := strings.LastIndex(input[:size], " ")
-		if split == -1 {
-			split = size
-		}
-		chunks = append(chunks, strings.TrimSpace(input[:split]))
-		input = strings.TrimSpace(input[split:])
-	}
-	if len(input) > 0 {
-		chunks = append(chunks, input)
-	}
-	return chunks
-}
-
-func makeChunks(textFile *os.File) ([]string, error) {
-	if textFile == nil {
-		return nil, altshiftErrors.NewWithTrace(ErrNilFile)
+		return "", nil, fmt.Errorf("output path: %w", err)
 	}
 
 	textBytes, err := io.ReadAll(textFile)
 	if err != nil {
-		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("io read all: %w", err))
+		return "", nil, altshiftErrors.NewWithTrace(fmt.Errorf("io read all: %w", err))
+	}
+	if !utf8.Valid(textBytes) {
+		return "", nil, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: the text is not utf-8", altshiftErrors.ErrValidationError),
+		)
 	}
 
-	return chunkText(string(textBytes), 4500), nil
+	chunks := chunkText(string(textBytes), maxChunkBytes, maxSentenceBytes)
+	if len(chunks) == 0 {
+		return "", nil, altshiftErrors.NewWithTrace(empty_error.New("text"))
+	}
+
+	return path, chunks, nil
+}
+
+// synthesize synthesizes the chunks and writes their audio, in order, to path.
+func synthesize(
+	ctx context.Context,
+	client speechSynthesizer,
+	chunks []string,
+	path string,
+	voice string,
+	languageCode string,
+	concurrency int,
+) error {
+	audio, err := synthesizeChunks(ctx, client, chunks, voice, languageCode, concurrency)
+	if err != nil {
+		return fmt.Errorf("synthesize chunks: %w", err)
+	}
+
+	if err := writeAudio(path, audio); err != nil {
+		return fmt.Errorf("write audio: %w", err)
+	}
+
+	return nil
+}
+
+// newClient makes a Text-to-Speech client on the application default credentials. A request refused for exceeding
+// the per-minute quota, or failing on Google's side, is tried again after a while, rather than failing the run.
+func newClient(ctx context.Context) (*text_to_speech.Client, error) {
+	source, err := altshiftGcp.NewClient().FindDefaultCredentials(ctx, []string{text_to_speech.Scope})
+	if err != nil {
+		return nil, fmt.Errorf("find default credentials: %w", err)
+	}
+
+	// A credential that cannot be refreshed (a lapsed reauthentication, say) fails every request alike, and the
+	// transport reports that as the network failing, which is retried: try it once, before anything is sent.
+	if _, err := source.Token(); err != nil {
+		return nil, fmt.Errorf("token: %w", err)
+	}
+
+	return text_to_speech.NewClient(
+		text_to_speech_config.WithFetchOptions(
+			fetch_config.WithHttpClient(&http.Client{Transport: &transport.Transport{Source: source}, Timeout: requestTimeout}),
+			fetch_config.WithRetryConfig(
+				retry_config.New(
+					retry_config.WithCount(6),
+					retry_config.WithBaseDelay(2*time.Second),
+					retry_config.WithMaximumWaitTime(90*time.Second),
+					retry_config.WithResponseChecker(google_api.RetryResponseChecker),
+				),
+			),
+		),
+	), nil
 }
 
 func main() {
@@ -142,9 +116,10 @@ func main() {
 	slog.SetDefault(logger.Logger)
 
 	var textFile os.File
-	var outFile os.File
-	voice := "en-US-Chirp3-HD-Orus"
-	languageCode := "en-US"
+	var outPath string
+	var voice string
+	var languageCode string
+	var concurrency int
 
 	argumentParser := argument_parser.Parser{
 		Options: []option.Option{
@@ -155,35 +130,35 @@ func main() {
 				true,
 				&textFile,
 			),
-			option.NewFileOptionExtra(
-				'o',
-				"out",
-				"The path of the output file.",
-				true,
-				os.O_WRONLY|os.O_CREATE|os.O_TRUNC,
-				0600,
-				&outFile,
+			option.WithMetavar(
+				option.NewStringOption(
+					'o',
+					"out",
+					"The path of the MP3 file to write, which is replaced only once all of the text is synthesized.",
+					true,
+					&outPath,
+				),
+				"FILE",
 			),
-			option.NewStringOption(
-				'v',
-				"voice",
-				"The voice to use.",
-				false,
-				&voice,
+			option.WithDefault(
+				option.NewStringOption('v', "voice", "The voice to use.", false, &voice),
+				defaultVoice,
 			),
-			option.NewStringOption(
-				'l',
-				"language-code",
-				"The language code of the voice.",
-				false,
-				&languageCode,
+			option.WithDefault(
+				option.NewStringOption('l', "language-code", "The language code of the voice.", false, &languageCode),
+				defaultLanguageCode,
+			),
+			option.WithDefault(
+				option.NewIntOption('c', "concurrency", "The most chunks to synthesize at once.", false, &concurrency),
+				strconv.Itoa(defaultConcurrency),
 			),
 		},
 	}
 
-	if err := argumentParser.Parse(); err != nil {
-		logger.FatalWithExitingMessage("An error occurred when parsing the arguments.", err)
+	if err := argumentParser.Validate(); err != nil {
+		logger.FatalWithExitingMessage("An error occurred when validating the argument parser.", err)
 	}
+	argumentParser.ParseOrExit()
 
 	defer func() {
 		if err := textFile.Close(); err != nil {
@@ -191,29 +166,21 @@ func main() {
 		}
 	}()
 
-	defer func() {
-		if err := outFile.Close(); err != nil {
-			logger.Error("An error occurred when closing the output file.", err)
-		}
-	}()
-
-	// TODO: The chunks need extra processing to not hit the 900-byte sentence limit.
-
-	chunks, err := makeChunks(&textFile)
+	path, chunks, err := prepare(&textFile, outPath)
 	if err != nil {
-		logger.FatalWithExitingMessage("An error occurred when making chunks.", err)
+		logger.FatalWithExitingMessage("An error occurred when preparing the text.", err)
 	}
 
 	logger.Info(fmt.Sprintf("Created %d chunks.", len(chunks)))
 
-	chunkMap, err := synthesizeChunks(context.Background(), chunks, voice, languageCode)
+	ctx := context.Background()
+
+	client, err := newClient(ctx)
 	if err != nil {
-		logger.FatalWithExitingMessage("An error occurred when synthesizing chunks.", err)
+		logger.FatalWithExitingMessage("An error occurred when making the text to speech client.", err)
 	}
 
-	for _, chunk := range chunkMap {
-		if _, err := outFile.Write(chunk); err != nil {
-			logger.Error("An error occurred when writing a chunk to the out file.", err)
-		}
+	if err := synthesize(ctx, client, chunks, path, voice, languageCode, concurrency); err != nil {
+		logger.FatalWithExitingMessage("An error occurred when synthesizing the text.", err)
 	}
 }

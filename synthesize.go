@@ -1,0 +1,102 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"github.com/altshiftab/utils_go/pkg/cloud/gcp/text_to_speech"
+	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
+	"github.com/altshiftab/utils_go/pkg/http/types/fetch_config"
+	"golang.org/x/sync/errgroup"
+)
+
+type speechSynthesizer interface {
+	SynthesizeSpeech(ctx context.Context, request *text_to_speech.SynthesizeSpeechRequest, options ...fetch_config.Option) ([]byte, error)
+}
+
+// synthesizeChunks synthesizes each chunk as MP3, at most concurrency at a time, and returns their audio in the chunks'
+// order. Any chunk failing fails them all, the audio of the others being of no use without it.
+func synthesizeChunks(
+	ctx context.Context,
+	client speechSynthesizer,
+	chunks []string,
+	voice string,
+	languageCode string,
+	concurrency int,
+) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if client == nil {
+		return nil, altshiftErrors.NewWithTrace(nil_error.New("client"))
+	}
+	if voice == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("voice"))
+	}
+	if languageCode == "" {
+		return nil, altshiftErrors.NewWithTrace(empty_error.New("language code"))
+	}
+	if concurrency < 1 {
+		return nil, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: the concurrency is %d, and must be at least 1", altshiftErrors.ErrValidationError, concurrency),
+		)
+	}
+
+	if len(chunks) == 0 {
+		return nil, nil
+	}
+
+	audio := make([][]byte, len(chunks))
+
+	errGroup, errGroupCtx := errgroup.WithContext(ctx)
+	errGroup.SetLimit(concurrency)
+
+	for i, chunk := range chunks {
+		if errGroupCtx.Err() != nil {
+			break
+		}
+
+		errGroup.Go(
+			func() error {
+				request := &text_to_speech.SynthesizeSpeechRequest{
+					Input:       &text_to_speech.SynthesisInput{Text: chunk},
+					Voice:       &text_to_speech.VoiceSelectionParams{LanguageCode: languageCode, Name: voice},
+					AudioConfig: &text_to_speech.AudioConfig{AudioEncoding: text_to_speech.AudioEncodingMp3},
+				}
+
+				content, err := client.SynthesizeSpeech(errGroupCtx, request)
+				if err != nil {
+					return altshiftErrors.New(
+						fmt.Errorf("text to speech synthesize speech: %w", err),
+						i+1, chunk, languageCode, voice,
+					)
+				}
+				if len(content) == 0 {
+					return altshiftErrors.NewWithTrace(empty_error.New("audio content"), i+1, chunk)
+				}
+
+				audio[i] = content
+
+				slog.InfoContext(errGroupCtx, fmt.Sprintf("Synthesized chunk %d of %d.", i+1, len(chunks)))
+
+				return nil
+			},
+		)
+	}
+
+	if err := errGroup.Wait(); err != nil {
+		return nil, fmt.Errorf("err group wait: %w", err)
+	}
+
+	// A cancellation that stopped the loop before every chunk was started fails none of those started, so Wait does
+	// not report it.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return audio, nil
+}

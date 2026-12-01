@@ -33,6 +33,7 @@ const (
 	defaultVoice        = "en-US-Chirp3-HD-Orus"
 	defaultLanguageCode = "en-US"
 	defaultConcurrency  = 8
+	defaultGap          = "2s"
 
 	// requestTimeout bounds one attempt at synthesizing a chunk, which takes Chirp 3 HD a while for a full one.
 	requestTimeout = 3 * time.Minute
@@ -46,22 +47,37 @@ const (
 
 type options struct {
 	textFile     os.File
+	sectionsFile os.File
 	outPath      string
+	chaptersPath string
+	gap          string
 	voice        string
 	languageCode string
 	concurrency  int
 }
 
+// given says whether a file option was given, and so opened.
+func given(file *os.File) bool {
+	return *file != os.File{}
+}
+
 func newParser(opts *options) *argument_parser.Parser {
+	textOption := option.NewFileOption('t', "text", "The path of a file of text.", false, &opts.textFile)
+	sectionsOption := option.NewFileOption(
+		's',
+		"sections",
+		`The path of a JSON file of sections, {"title": …, "sections": [{"title": …, "text": …}, …]}, each of which becomes a chapter of the MP3.`,
+		false,
+		&opts.sectionsFile,
+	)
+
 	return &argument_parser.Parser{
+		ExclusiveGroups: []*argument_parser.ExclusiveGroup{
+			{Options: []option.Option{textOption, sectionsOption}, Required: true},
+		},
 		Options: []option.Option{
-			option.NewFileOption(
-				't',
-				"text",
-				"The path of a file of text.",
-				true,
-				&opts.textFile,
-			),
+			textOption,
+			sectionsOption,
 			option.WithMetavar(
 				option.NewStringOption(
 					'o',
@@ -71,6 +87,23 @@ func newParser(opts *options) *argument_parser.Parser {
 					&opts.outPath,
 				),
 				"FILE",
+			),
+			option.WithMetavar(
+				option.NewStringOption(
+					0,
+					"chapters",
+					"The path of a JSON file to write the chapters to, their times in seconds. Only with --sections.",
+					false,
+					&opts.chaptersPath,
+				),
+				"FILE",
+			),
+			option.WithMetavar(
+				option.WithDefault(
+					option.NewStringOption(0, "gap", "The silence between sections, as a Go duration.", false, &opts.gap),
+					defaultGap,
+				),
+				"DURATION",
 			),
 			option.WithDefault(
 				option.NewStringOption('v', "voice", "The voice to use.", false, &opts.voice),
@@ -128,7 +161,7 @@ func synthesize(
 	ctx context.Context,
 	client speechSynthesizer,
 	chunks []string,
-	out *output,
+	out audioWriter,
 	voice string,
 	languageCode string,
 	concurrency int,
@@ -221,7 +254,7 @@ func synthesizeThroughCache(
 	client speechSynthesizer,
 	cacheDir string,
 	chunks []string,
-	out *output,
+	out audioWriter,
 	voice string,
 	languageCode string,
 	concurrency int,
@@ -255,10 +288,40 @@ func synthesizeThroughCache(
 	return nil
 }
 
-func run(ctx context.Context, opts *options) error {
-	out, chunks, err := prepare(&opts.textFile, opts.outPath)
+// prepareRun makes ready the output and the chunks of whichever input was given.
+func prepareRun(opts *options) (audioWriter, []string, error) {
+	if !given(&opts.sectionsFile) {
+		if opts.chaptersPath != "" {
+			return nil, nil, altshiftErrors.NewWithTrace(
+				fmt.Errorf("%w: --chapters needs --sections", altshiftErrors.ErrValidationError),
+			)
+		}
+		out, chunks, err := prepare(&opts.textFile, opts.outPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("prepare: %w", err)
+		}
+		return out, chunks, nil
+	}
+
+	gap, err := time.ParseDuration(opts.gap)
 	if err != nil {
-		return fmt.Errorf("prepare: %w", err)
+		return nil, nil, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: the gap: time parse duration: %w", altshiftErrors.ErrParseError, err),
+			opts.gap,
+		)
+	}
+
+	b, chunks, err := prepareBook(&opts.sectionsFile, opts.outPath, opts.chaptersPath, gap)
+	if err != nil {
+		return nil, nil, fmt.Errorf("prepare book: %w", err)
+	}
+	return b, chunks, nil
+}
+
+func run(ctx context.Context, opts *options) error {
+	out, chunks, err := prepareRun(opts)
+	if err != nil {
+		return fmt.Errorf("prepare run: %w", err)
 	}
 	defer func() {
 		if err := out.discard(); err != nil {
@@ -307,8 +370,13 @@ func main() {
 	err := run(ctx, &opts)
 	stop()
 
-	if closeErr := opts.textFile.Close(); closeErr != nil {
-		logger.Error("An error occurred when closing the text file.", closeErr)
+	for _, file := range []*os.File{&opts.textFile, &opts.sectionsFile} {
+		if !given(file) {
+			continue
+		}
+		if closeErr := file.Close(); closeErr != nil {
+			logger.Error("An error occurred when closing the input file.", closeErr)
+		}
 	}
 
 	if err != nil {

@@ -177,9 +177,9 @@ func (out *output) write(ctx context.Context, audio [][]byte) error {
 	return ctx.Err()
 }
 
-// commit writes the audio, in order, and puts it in place of what the output held. On failure, what it held before is
-// left as it was, and the temporary file is removed.
-func (out *output) commit(ctx context.Context, audio [][]byte) error {
+// stage writes the audio, in order, to the temporary file, and closes it, ready for place. On failure the temporary
+// file is removed.
+func (out *output) stage(ctx context.Context, audio [][]byte) error {
 	if out == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("output"))
 	}
@@ -194,6 +194,19 @@ func (out *output) commit(ctx context.Context, audio [][]byte) error {
 		return errors.Join(err, out.discard())
 	}
 
+	return nil
+}
+
+// place puts the staged file in place of what the output held. On failure, what it held before is left as it was, and
+// the temporary file is removed.
+func (out *output) place() error {
+	if out == nil {
+		return altshiftErrors.NewWithTrace(nil_error.New("output"))
+	}
+	if out.done {
+		return altshiftErrors.NewWithTrace(fmt.Errorf("%w: the output is already done with", altshiftErrors.ErrValidationError))
+	}
+
 	if !out.inPlace {
 		if err := os.Rename(out.file.Name(), out.path); err != nil {
 			return errors.Join(
@@ -204,5 +217,17 @@ func (out *output) commit(ctx context.Context, audio [][]byte) error {
 	}
 	out.done = true
 
+	return nil
+}
+
+// commit writes the audio, in order, and puts it in place of what the output held. On failure, what it held before is
+// left as it was, and the temporary file is removed.
+func (out *output) commit(ctx context.Context, audio [][]byte) error {
+	if err := out.stage(ctx, audio); err != nil {
+		return fmt.Errorf("stage: %w", err)
+	}
+	if err := out.place(); err != nil {
+		return fmt.Errorf("place: %w", err)
+	}
 	return nil
 }

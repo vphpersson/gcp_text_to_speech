@@ -60,8 +60,9 @@ func frame(id string, body []byte) ([]byte, error) {
 	return append(encoded, body...), nil
 }
 
-// checkText refuses text that is not UTF-8, or that holds a NUL, which ID3v2.4 reads as a separator of values.
-func checkText(name string, text string) error {
+// CheckText refuses text a tag cannot hold as a title: text that is not UTF-8, or that holds a NUL, which ID3v2.4
+// reads as a separator of values. name says which text it is, in the error.
+func CheckText(name string, text string) error {
 	if !utf8.ValidString(text) {
 		return altshiftErrors.NewWithTrace(fmt.Errorf("%w: the %s is not utf-8", altshiftErrors.ErrValidationError, name), text)
 	}
@@ -115,7 +116,7 @@ func chapterFrame(elementID string, chapter *Chapter) ([]byte, error) {
 // top-level, ordered CTOC frame. The chapters must follow one another without overlapping, and be at most MaxChapters.
 // With neither a title nor chapters there is nothing to tag, and Tag returns nothing.
 func Tag(title string, chapters []*Chapter) ([]byte, error) {
-	if err := checkText("title", title); err != nil {
+	if err := CheckText("title", title); err != nil {
 		return nil, err
 	}
 	if len(chapters) > MaxChapters {
@@ -141,7 +142,7 @@ func Tag(title string, chapters []*Chapter) ([]byte, error) {
 			if chapter == nil {
 				return nil, altshiftErrors.NewWithTrace(nil_error.New("chapter"), i+1)
 			}
-			if err := checkText("chapter title", chapter.Title); err != nil {
+			if err := CheckText("chapter title", chapter.Title); err != nil {
 				return nil, err
 			}
 			if chapter.Start < previousEnd || chapter.End < chapter.Start {

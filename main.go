@@ -54,6 +54,19 @@ type options struct {
 	voice        string
 	languageCode string
 	concurrency  int
+
+	// chaptersGiven and gapGiven say whether --chapters and --gap were given at all, as distinct from holding their
+	// defaults; noteGiven sets them from the options below once the arguments are parsed.
+	chaptersGiven  bool
+	gapGiven       bool
+	chaptersOption option.Option
+	gapOption      option.Option
+}
+
+// noteGiven records whether the options that only --sections takes were given.
+func noteGiven(parser *argument_parser.Parser, opts *options) {
+	opts.chaptersGiven = parser.Given(opts.chaptersOption)
+	opts.gapGiven = parser.Given(opts.gapOption)
 }
 
 // given says whether a file option was given, and so opened.
@@ -69,6 +82,24 @@ func newParser(opts *options) *argument_parser.Parser {
 		`The path of a JSON file of sections, {"title": …, "sections": [{"title": …, "text": …}, …]}, each of which becomes a chapter of the MP3.`,
 		false,
 		&opts.sectionsFile,
+	)
+
+	opts.chaptersOption = option.WithMetavar(
+		option.NewStringOption(
+			0,
+			"chapters",
+			"The path of a JSON file to write the chapters to, their times in seconds. Only with --sections.",
+			false,
+			&opts.chaptersPath,
+		),
+		"FILE",
+	)
+	opts.gapOption = option.WithMetavar(
+		option.WithDefault(
+			option.NewStringOption(0, "gap", "The silence between sections, as a Go duration, at most a minute. Only with --sections.", false, &opts.gap),
+			defaultGap,
+		),
+		"DURATION",
 	)
 
 	return &argument_parser.Parser{
@@ -88,23 +119,8 @@ func newParser(opts *options) *argument_parser.Parser {
 				),
 				"FILE",
 			),
-			option.WithMetavar(
-				option.NewStringOption(
-					0,
-					"chapters",
-					"The path of a JSON file to write the chapters to, their times in seconds. Only with --sections.",
-					false,
-					&opts.chaptersPath,
-				),
-				"FILE",
-			),
-			option.WithMetavar(
-				option.WithDefault(
-					option.NewStringOption(0, "gap", "The silence between sections, as a Go duration.", false, &opts.gap),
-					defaultGap,
-				),
-				"DURATION",
-			),
+			opts.chaptersOption,
+			opts.gapOption,
 			option.WithDefault(
 				option.NewStringOption('v', "voice", "The voice to use.", false, &opts.voice),
 				defaultVoice,
@@ -291,9 +307,9 @@ func synthesizeThroughCache(
 // prepareRun makes ready the output and the chunks of whichever input was given.
 func prepareRun(opts *options) (audioWriter, []string, error) {
 	if !given(&opts.sectionsFile) {
-		if opts.chaptersPath != "" {
+		if opts.chaptersGiven || opts.gapGiven {
 			return nil, nil, altshiftErrors.NewWithTrace(
-				fmt.Errorf("%w: --chapters needs --sections", altshiftErrors.ErrValidationError),
+				fmt.Errorf("%w: --chapters and --gap need --sections", altshiftErrors.ErrValidationError),
 			)
 		}
 		out, chunks, err := prepare(&opts.textFile, opts.outPath)
@@ -301,6 +317,10 @@ func prepareRun(opts *options) (audioWriter, []string, error) {
 			return nil, nil, fmt.Errorf("prepare: %w", err)
 		}
 		return out, chunks, nil
+	}
+
+	if opts.chaptersGiven && opts.chaptersPath == "" {
+		return nil, nil, altshiftErrors.NewWithTrace(empty_error.New("chapters path"))
 	}
 
 	gap, err := time.ParseDuration(opts.gap)
@@ -359,6 +379,7 @@ func main() {
 		logger.FatalWithExitingMessage("An error occurred when validating the argument parser.", err)
 	}
 	argumentParser.ParseOrExit()
+	noteGiven(argumentParser, &opts)
 
 	// Ctrl-C cancels the requests in flight and leaves the output as it was; a second one ends the program at once.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

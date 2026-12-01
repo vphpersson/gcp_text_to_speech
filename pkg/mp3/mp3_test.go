@@ -18,6 +18,8 @@ const (
 	mpeg1Header uint32 = 0xfffb9064
 	// layer2Header is MPEG-1 Layer II, 192 kbit/s, 48 kHz, stereo, no CRC.
 	layer2Header uint32 = 0xfffda404
+	// layer2Header44 is MPEG-1 Layer II, 160 kbit/s, 44.1 kHz, stereo, no CRC: mpeg1Header's rate, another layer.
+	layer2Header44 uint32 = 0xfffd9004
 	// frameDuration is how long one of Google's frames lasts.
 	frameDuration = 24 * time.Millisecond
 )
@@ -55,6 +57,16 @@ func infoFrame(t *testing.T, tag string) []byte {
 	return data
 }
 
+// protectedInfoFrame makes a frame of Google's format but with a CRC, holding an Info tag shift bytes after the side
+// information.
+func protectedInfoFrame(t *testing.T, shift int) []byte {
+	t.Helper()
+
+	data := frame(t, googleHeader&^(1<<16), 0)
+	copy(data[HeaderLength+9+shift:], "Info")
+	return data
+}
+
 // id3v2 makes an ID3v2 tag with a body of size bytes.
 func id3v2(size int) []byte {
 	return append([]byte{'I', 'D', '3', 4, 0, 0, byte(size >> 21 & 0x7f), byte(size >> 14 & 0x7f), byte(size >> 7 & 0x7f), byte(size & 0x7f)}, make([]byte, size)...)
@@ -66,7 +78,7 @@ func TestParseHeader(t *testing.T) {
 	testCases := []struct {
 		name     string
 		data     []byte
-		expected Header
+		expected *Header
 		length   int
 		samples  int
 		wantErr  error
@@ -74,42 +86,42 @@ func TestParseHeader(t *testing.T) {
 		{
 			name:     "Google's",
 			data:     binary.BigEndian.AppendUint32(nil, googleHeader),
-			expected: Header{Version: Version2, Layer: 3, Bitrate: 32000, SampleRate: 24000, ChannelMode: Mono},
+			expected: &Header{Version: Version2, Layer: 3, Bitrate: 32000, SampleRate: 24000, ChannelMode: Mono},
 			length:   96,
 			samples:  576,
 		},
 		{
 			name:     "MPEG-1 Layer III",
 			data:     binary.BigEndian.AppendUint32(nil, mpeg1Header),
-			expected: Header{Version: Version1, Layer: 3, Bitrate: 128000, SampleRate: 44100, ChannelMode: JointStereo},
+			expected: &Header{Version: Version1, Layer: 3, Bitrate: 128000, SampleRate: 44100, ChannelMode: JointStereo},
 			length:   417,
 			samples:  1152,
 		},
 		{
 			name:     "MPEG-1 Layer III, padded",
 			data:     binary.BigEndian.AppendUint32(nil, mpeg1Header|1<<9),
-			expected: Header{Version: Version1, Layer: 3, Bitrate: 128000, SampleRate: 44100, Padding: true, ChannelMode: JointStereo},
+			expected: &Header{Version: Version1, Layer: 3, Bitrate: 128000, SampleRate: 44100, Padding: true, ChannelMode: JointStereo},
 			length:   418,
 			samples:  1152,
 		},
 		{
 			name:     "MPEG-1 Layer III with a CRC",
 			data:     binary.BigEndian.AppendUint32(nil, mpeg1Header&^(1<<16)),
-			expected: Header{Version: Version1, Layer: 3, Protected: true, Bitrate: 128000, SampleRate: 44100, ChannelMode: JointStereo},
+			expected: &Header{Version: Version1, Layer: 3, Protected: true, Bitrate: 128000, SampleRate: 44100, ChannelMode: JointStereo},
 			length:   417,
 			samples:  1152,
 		},
 		{
 			name:     "MPEG-1 Layer II",
 			data:     binary.BigEndian.AppendUint32(nil, layer2Header),
-			expected: Header{Version: Version1, Layer: 2, Bitrate: 192000, SampleRate: 48000, ChannelMode: Stereo},
+			expected: &Header{Version: Version1, Layer: 2, Bitrate: 192000, SampleRate: 48000, ChannelMode: Stereo},
 			length:   576,
 			samples:  1152,
 		},
 		{
 			name:     "MPEG-2.5 Layer III",
 			data:     []byte{0xff, 0xe3, 0x10, 0xc4},
-			expected: Header{Version: Version25, Layer: 3, Bitrate: 8000, SampleRate: 11025, ChannelMode: Mono},
+			expected: &Header{Version: Version25, Layer: 3, Bitrate: 8000, SampleRate: 11025, ChannelMode: Mono},
 			length:   52,
 			samples:  576,
 		},
@@ -137,10 +149,16 @@ func TestParseHeader(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			got := *header
-			got.raw = 0
-			if got != testCase.expected {
-				t.Errorf("header = %+v, want %+v", got, testCase.expected)
+			if *header != *testCase.expected {
+				t.Errorf("header = %+v, want %+v", *header, *testCase.expected)
+			}
+			// Encoded again, the header is what was read, but for the bits after the channel mode, which are left 0.
+			raw, err := header.encode()
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if want := binary.BigEndian.Uint32(testCase.data) &^ 0x3f; raw != want {
+				t.Errorf("encoded %#08x, want %#08x", raw, want)
 			}
 			if length := header.Length(); length != testCase.length {
 				t.Errorf("length = %d, want %d", length, testCase.length)
@@ -172,6 +190,8 @@ func TestFrames(t *testing.T) {
 		{name: "an ID3v1 tag last", data: append(bytes.Clone(three), tagV1...), expected: three, count: 3},
 		{name: "a Xing header first", data: append(infoFrame(t, "Xing"), three...), expected: three, count: 3},
 		{name: "an Info header first", data: append(infoFrame(t, "Info"), three...), expected: three, count: 3},
+		{name: "a protected Info header, where LAME puts it", data: append(protectedInfoFrame(t, 0), three...), expected: three, count: 3},
+		{name: "a protected Info header, after the CRC", data: append(protectedInfoFrame(t, 2), three...), expected: three, count: 3},
 		{
 			name:     "an Info header later, which is not a header",
 			data:     append(bytes.Clone(three), infoFrame(t, "Info")...),
@@ -236,6 +256,19 @@ func TestSilence(t *testing.T) {
 		{name: "Google's format", header: parse(googleHeader), count: 3},
 		{name: "a padded frame with a CRC, as a template", header: parse(mpeg1Header&^(1<<16) | 1<<9), count: 2},
 		{name: "none", header: parse(googleHeader), count: 0},
+		{
+			name:   "a header made by hand",
+			header: &Header{Version: Version2, Layer: 3, Bitrate: 32000, SampleRate: 24000, ChannelMode: Mono},
+			count:  2,
+		},
+		{name: "a header made by hand, without a sample rate", header: &Header{Version: Version2, Layer: 3, Bitrate: 32000}, count: 1, wantErr: true},
+		{name: "a header made by hand, without a bitrate", header: &Header{Version: Version2, Layer: 3, SampleRate: 24000}, count: 1, wantErr: true},
+		{
+			name:    "a header made by hand, with a bitrate no header encodes",
+			header:  &Header{Version: Version2, Layer: 3, Bitrate: 33000, SampleRate: 24000, ChannelMode: Mono},
+			count:   1,
+			wantErr: true,
+		},
 		{name: "Layer II", header: parse(layer2Header), count: 1, wantErr: true},
 		{name: "a negative count", header: parse(googleHeader), count: -1, wantErr: true},
 		{name: "no header", header: nil, count: 1, wantErr: true},
@@ -321,6 +354,18 @@ func TestJoin(t *testing.T) {
 			gap:      11 * time.Millisecond,
 			expected: []*Span{{0, frameDuration}, {frameDuration, 2 * frameDuration}},
 		},
+		{
+			name:     "a gap of exactly half a frame",
+			parts:    [][]byte{stream(t, googleHeader, 1), stream(t, googleHeader, 1)},
+			gap:      12 * time.Millisecond,
+			silence:  1,
+			expected: []*Span{{0, frameDuration}, {2 * frameDuration, 3 * frameDuration}},
+		},
+		{
+			name:    "parts of two layers",
+			parts:   [][]byte{stream(t, mpeg1Header, 1), stream(t, layer2Header44, 1)},
+			wantErr: true,
+		},
 		{name: "no parts", parts: nil, wantErr: true},
 		{name: "an empty part", parts: [][]byte{stream(t, googleHeader, 1), nil}, wantErr: true},
 		{name: "a part that is not MP3", parts: [][]byte{stream(t, googleHeader, 1), []byte("audio")}, wantErr: true},
@@ -386,6 +431,32 @@ func TestJoin(t *testing.T) {
 			}
 			if !bytes.Equal(joined.Data, expected) {
 				t.Errorf("the joined audio is not the parts with %d frames of silence between them", testCase.silence)
+			}
+		})
+	}
+}
+
+func TestSamplesDuration(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		samples  int64
+		rate     int
+		expected time.Duration
+	}{
+		{name: "a frame of Google's", samples: 576, rate: 24000, expected: 24 * time.Millisecond},
+		{name: "a frame at 44.1 kHz", samples: 1152, rate: 44100, expected: 26122448 * time.Nanosecond},
+		{name: "107 hours at 24 kHz, past where samples times a second overflows", samples: 107 * 3600 * 24000, rate: 24000, expected: 107 * time.Hour},
+		{name: "a thousand hours at 48 kHz", samples: 1000 * 3600 * 48000, rate: 48000, expected: 1000 * time.Hour},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := samplesDuration(testCase.samples, testCase.rate); got != testCase.expected {
+				t.Errorf("duration = %s, want %s", got, testCase.expected)
 			}
 		})
 	}

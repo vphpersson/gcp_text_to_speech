@@ -96,6 +96,8 @@ func TestReadDocument(t *testing.T) {
 		{name: "no sections member", content: `{"title": "Book"}`, wantEmpty: true},
 		{name: "a null section", content: `{"sections": [null]}`, wantNil: true},
 		{name: "a section without a title", content: `{"sections": [{"title": " ", "text": "First."}]}`, wantEmpty: true},
+		{name: "a title with a NUL", content: `{"title": "Bo\u0000ok", "sections": [{"title": "One", "text": "x"}]}`, wantIs: altshiftErrors.ErrValidationError},
+		{name: "a section title with a NUL", content: `{"sections": [{"title": "O\u0000ne", "text": "x"}]}`, wantIs: altshiftErrors.ErrValidationError},
 		{name: "more sections than chapters", content: sectionsJSON(t, map[string]any{"sections": tooMany}), wantIs: altshiftErrors.ErrValidationError},
 	}
 
@@ -174,6 +176,7 @@ func TestPrepareBook(t *testing.T) {
 		},
 		{name: "a section without text", content: `{"sections": [{"title": "One", "text": " \n"}]}`, wantEmpty: true},
 		{name: "a negative gap", content: twoSections, gap: -time.Second, wantIs: altshiftErrors.ErrValidationError},
+		{name: "a gap over a minute", content: twoSections, gap: maxGap + time.Millisecond, wantIs: altshiftErrors.ErrValidationError},
 		{name: "the chapters file as the output", content: twoSections, chapters: "out", wantIs: altshiftErrors.ErrValidationError},
 		{name: "the chapters file a link to the output", content: twoSections, chapters: "link", wantIs: altshiftErrors.ErrValidationError},
 		{name: "the sections file as the output", content: twoSections, sectionsAsOut: true, wantIs: altshiftErrors.ErrValidationError},
@@ -277,6 +280,9 @@ func TestBookCommit(t *testing.T) {
 		audio        [][]byte
 		gap          time.Duration
 		withChapters bool
+		// spoil makes the book fail at commit; cancel cancels the context first.
+		spoil  func(t *testing.T, b *book)
+		cancel bool
 		// expectedFrames is how many audio frames the MP3 holds; expected is its chapters.
 		expectedFrames int
 		expected       *chapterList
@@ -300,6 +306,29 @@ func TestBookCommit(t *testing.T) {
 		},
 		{name: "audio that is not MP3", audio: [][]byte{mp3Frames(5), []byte("audio")}, withChapters: true, wantErr: true},
 		{name: "too few chunks of audio", audio: [][]byte{mp3Frames(5)}, withChapters: true, wantErr: true},
+		{
+			name:         "the chapters failing to be written",
+			audio:        [][]byte{mp3Frames(5), mp3Frames(3)},
+			withChapters: true,
+			spoil: func(t *testing.T, b *book) {
+				if err := b.chapters.file.Close(); err != nil {
+					t.Fatalf("close: %v", err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name:         "the MP3 failing to be written",
+			audio:        [][]byte{mp3Frames(5), mp3Frames(3)},
+			withChapters: true,
+			spoil: func(t *testing.T, b *book) {
+				if err := b.audio.file.Close(); err != nil {
+					t.Fatalf("close: %v", err)
+				}
+			},
+			wantErr: true,
+		},
+		{name: "cancelled", audio: [][]byte{mp3Frames(5), mp3Frames(3)}, withChapters: true, cancel: true, wantErr: true},
 	}
 
 	for _, testCase := range testCases {
@@ -307,9 +336,24 @@ func TestBookCommit(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
+			chaptersPath := filepath.Join(dir, "chapters.json")
+			wantEntries := []string{"out.mp3", "sections.json"}
+			if testCase.withChapters {
+				// A previous run's chapters, which a failed run must not leave beside a new MP3, nor replace.
+				writeFile(t, chaptersPath, "old chapters")
+				wantEntries = []string{"chapters.json", "out.mp3", "sections.json"}
+			}
 			b, _ := prepareTestBook(t, dir, content, testCase.gap, testCase.withChapters)
+			if testCase.spoil != nil {
+				testCase.spoil(t, b)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if testCase.cancel {
+				cancel()
+			}
 
-			err := b.commit(context.Background(), testCase.audio)
+			err := b.commit(ctx, testCase.audio)
 			if (err != nil) != testCase.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, testCase.wantErr)
 			}
@@ -318,8 +362,13 @@ func TestBookCommit(t *testing.T) {
 				if got := readFile(t, filepath.Join(dir, "out.mp3")); got != "old audio" {
 					t.Errorf("the output file now holds %q", got)
 				}
-				if names := dirEntries(t, dir); !slices.Equal(names, []string{"out.mp3", "sections.json"}) {
-					t.Errorf("the directory holds %q", names)
+				if testCase.withChapters {
+					if got := readFile(t, chaptersPath); got != "old chapters" {
+						t.Errorf("the chapters file now holds %q", got)
+					}
+				}
+				if names := dirEntries(t, dir); !slices.Equal(names, wantEntries) {
+					t.Errorf("the directory holds %q, want %q", names, wantEntries)
 				}
 				return
 			}
@@ -335,12 +384,11 @@ func TestBookCommit(t *testing.T) {
 			if len(frames) != testCase.expectedFrames {
 				t.Errorf("%d frames, want %d", len(frames), testCase.expectedFrames)
 			}
+			if names := dirEntries(t, dir); !slices.Equal(names, wantEntries) {
+				t.Errorf("the directory holds %q, want %q", names, wantEntries)
+			}
 
-			chaptersPath := filepath.Join(dir, "chapters.json")
 			if !testCase.withChapters {
-				if _, err := os.Stat(chaptersPath); err == nil {
-					t.Errorf("a chapters file was written unasked")
-				}
 				return
 			}
 			var got chapterList
@@ -354,6 +402,59 @@ func TestBookCommit(t *testing.T) {
 				if *chapter != *testCase.expected.Chapters[i] {
 					t.Errorf("chapter %d = %+v, want %+v", i+1, *chapter, *testCase.expected.Chapters[i])
 				}
+			}
+		})
+	}
+}
+
+func TestSameDestination(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink("real", filepath.Join(dir, "alias")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(realDir, "a.mp3"), "a")
+	writeFile(t, filepath.Join(realDir, "b.mp3"), "b")
+	if err := os.Link(filepath.Join(realDir, "a.mp3"), filepath.Join(dir, "hard.mp3")); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	if err := os.Symlink("real/a.mp3", filepath.Join(dir, "soft.mp3")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	testCases := []struct {
+		name     string
+		a        string
+		b        string
+		expected bool
+	}{
+		{name: "one path, not there yet", a: filepath.Join(realDir, "x.mp3"), b: filepath.Join(realDir, "x.mp3"), expected: true},
+		{name: "through a linked directory, not there yet", a: filepath.Join(realDir, "x.mp3"), b: filepath.Join(dir, "alias", "x.mp3"), expected: true},
+		{name: "through a linked directory, below a directory not there yet", a: filepath.Join(realDir, "new", "x.mp3"), b: filepath.Join(dir, "alias", "new", "x.mp3"), expected: true},
+		{name: "two files not there yet", a: filepath.Join(realDir, "x.mp3"), b: filepath.Join(realDir, "y.mp3"), expected: false},
+		{name: "a file and a hard link to it", a: filepath.Join(realDir, "a.mp3"), b: filepath.Join(dir, "hard.mp3"), expected: true},
+		{name: "a file and a symbolic link to it", a: filepath.Join(realDir, "a.mp3"), b: filepath.Join(dir, "soft.mp3"), expected: true},
+		{name: "a file and itself through a linked directory", a: filepath.Join(realDir, "a.mp3"), b: filepath.Join(dir, "alias", "a.mp3"), expected: true},
+		{name: "two files", a: filepath.Join(realDir, "a.mp3"), b: filepath.Join(realDir, "b.mp3"), expected: false},
+		{name: "a file and one not there yet", a: filepath.Join(realDir, "a.mp3"), b: filepath.Join(realDir, "x.mp3"), expected: false},
+		{name: "standard output by two names", a: "/dev/stdout", b: "/dev/fd/1", expected: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			same, err := sameDestination(testCase.a, testCase.b)
+			if err != nil {
+				t.Fatalf("same destination: %v", err)
+			}
+			if same != testCase.expected {
+				t.Errorf("same = %v, want %v", same, testCase.expected)
 			}
 		})
 	}
@@ -411,15 +512,24 @@ func TestPrepareRun(t *testing.T) {
 	testCases := []struct {
 		name     string
 		sections bool
-		chapters string
-		gap      string
-		wantIs   error
+		// chapters is the chapters file's name, chaptersGiven and gapGiven whether the options were given.
+		chapters      string
+		chaptersGiven bool
+		gap           string
+		gapGiven      bool
+		// wantIs is the sentinel the error must wrap; wantEmpty asks for an empty error.
+		wantIs    error
+		wantEmpty bool
 	}{
 		{name: "a text", gap: defaultGap},
-		{name: "sections", sections: true, chapters: "chapters.json", gap: "1.5s"},
-		{name: "chapters without sections", chapters: "chapters.json", gap: defaultGap, wantIs: altshiftErrors.ErrValidationError},
-		{name: "a gap that is not a duration", sections: true, gap: "two seconds", wantIs: altshiftErrors.ErrParseError},
-		{name: "a negative gap", sections: true, gap: "-1s", wantIs: altshiftErrors.ErrValidationError},
+		{name: "sections", sections: true, chapters: "chapters.json", chaptersGiven: true, gap: "1.5s", gapGiven: true},
+		{name: "sections with the default gap", sections: true, gap: defaultGap},
+		{name: "chapters without sections", chapters: "chapters.json", chaptersGiven: true, gap: defaultGap, wantIs: altshiftErrors.ErrValidationError},
+		{name: "an empty chapters path without sections", chaptersGiven: true, gap: defaultGap, wantIs: altshiftErrors.ErrValidationError},
+		{name: "a gap without sections", gap: "5s", gapGiven: true, wantIs: altshiftErrors.ErrValidationError},
+		{name: "an empty chapters path", sections: true, chaptersGiven: true, gap: defaultGap, wantEmpty: true},
+		{name: "a gap that is not a duration", sections: true, gap: "two seconds", gapGiven: true, wantIs: altshiftErrors.ErrParseError},
+		{name: "a negative gap", sections: true, gap: "-1s", gapGiven: true, wantIs: altshiftErrors.ErrValidationError},
 	}
 
 	for _, testCase := range testCases {
@@ -427,7 +537,12 @@ func TestPrepareRun(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			opts := &options{outPath: filepath.Join(dir, "out.mp3"), gap: testCase.gap}
+			opts := &options{
+				outPath:       filepath.Join(dir, "out.mp3"),
+				gap:           testCase.gap,
+				chaptersGiven: testCase.chaptersGiven,
+				gapGiven:      testCase.gapGiven,
+			}
 			if testCase.sections {
 				path := filepath.Join(dir, "sections.json")
 				writeFile(t, path, `{"sections": [{"title": "One", "text": "First."}]}`)
@@ -442,13 +557,18 @@ func TestPrepareRun(t *testing.T) {
 			}
 
 			out, chunks, err := prepareRun(opts)
-			if testCase.wantIs != nil {
+			switch {
+			case testCase.wantEmpty:
+				if _, ok := errors.AsType[*empty_error.Error](err); !ok {
+					t.Fatalf("err = %v, want an empty error", err)
+				}
+				return
+			case testCase.wantIs != nil:
 				if !errors.Is(err, testCase.wantIs) {
 					t.Fatalf("err = %v, want %v", err, testCase.wantIs)
 				}
 				return
-			}
-			if err != nil {
+			case err != nil:
 				t.Fatalf("unexpected error: %v", err)
 			}
 			t.Cleanup(func() { _ = out.discard() })
@@ -477,7 +597,9 @@ func TestParser_Sections(t *testing.T) {
 		args     []string
 		chapters string
 		gap      string
-		wantErr  bool
+		// given says that --chapters and --gap were given.
+		given   bool
+		wantErr bool
 	}{
 		{name: "the defaults", args: []string{"-s", sectionsPath, "-o", "out.mp3"}, gap: defaultGap},
 		{
@@ -485,6 +607,13 @@ func TestParser_Sections(t *testing.T) {
 			args:     []string{"--sections", sectionsPath, "-o", "out.mp3", "--chapters", "chapters.json", "--gap=500ms"},
 			chapters: "chapters.json",
 			gap:      "500ms",
+			given:    true,
+		},
+		{
+			name:  "the defaults given",
+			args:  []string{"-s", sectionsPath, "-o", "out.mp3", "--chapters=", "--gap", defaultGap},
+			gap:   defaultGap,
+			given: true,
 		},
 		{name: "text and sections", args: []string{"-t", textPath, "-s", sectionsPath, "-o", "out.mp3"}, wantErr: true},
 		{name: "neither text nor sections", args: []string{"-o", "out.mp3"}, wantErr: true},
@@ -522,6 +651,10 @@ func TestParser_Sections(t *testing.T) {
 			}
 			if opts.chaptersPath != testCase.chapters || opts.gap != testCase.gap {
 				t.Errorf("chapters = %q, gap = %q; want %q, %q", opts.chaptersPath, opts.gap, testCase.chapters, testCase.gap)
+			}
+			noteGiven(parser, &opts)
+			if opts.chaptersGiven != testCase.given || opts.gapGiven != testCase.given {
+				t.Errorf("chapters given %v, gap given %v; want %v", opts.chaptersGiven, opts.gapGiven, testCase.given)
 			}
 		})
 	}

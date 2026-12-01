@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,6 +20,9 @@ import (
 	"github.com/vphpersson/gcp_text_to_speech/pkg/id3"
 	"github.com/vphpersson/gcp_text_to_speech/pkg/mp3"
 )
+
+// maxGap is the longest silence between sections: a pause, not a way of making a file of silence.
+const maxGap = time.Minute
 
 // document is what --sections reads: a text in sections, each of which becomes a chapter of the MP3.
 type document struct {
@@ -74,12 +78,20 @@ func readDocument(file *os.File) (*document, error) {
 			),
 		)
 	}
+	// The titles go into the tag, which is made only after everything is synthesized: what it would refuse is refused
+	// now, before anything is paid for.
+	if err := id3.CheckText("title", doc.Title); err != nil {
+		return nil, fmt.Errorf("id3 check text: %w", err)
+	}
 	for i, s := range doc.Sections {
 		if s == nil {
 			return nil, altshiftErrors.NewWithTrace(nil_error.New("section"), i+1)
 		}
 		if strings.TrimSpace(s.Title) == "" {
 			return nil, altshiftErrors.NewWithTrace(empty_error.New("section title"), i+1)
+		}
+		if err := id3.CheckText("section title", s.Title); err != nil {
+			return nil, altshiftErrors.New(fmt.Errorf("id3 check text: %w", err), i+1)
 		}
 	}
 
@@ -98,34 +110,65 @@ type book struct {
 	chapters *output
 }
 
-// sameDestination says whether two output paths end at the same file, by whatever links, so that one would replace
-// the other.
-func sameDestination(a string, b string) (bool, error) {
-	resolved := make([]string, 2)
-	for i, path := range []string{a, b} {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return false, altshiftErrors.NewWithTrace(fmt.Errorf("filepath abs: %w", err), path)
-		}
-		if resolved[i], err = resolvePath(absolute); err != nil {
-			return false, fmt.Errorf("resolve path: %w", err)
-		}
+// canonicalPath is the file path names, the links of its last component and of its directories resolved, whether the
+// file exists yet or not.
+func canonicalPath(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", altshiftErrors.NewWithTrace(fmt.Errorf("filepath abs: %w", err), path)
 	}
-	if resolved[0] == resolved[1] {
-		return true, nil
+	resolved, err := resolvePath(absolute)
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", err)
 	}
 
-	infoA, errA := os.Stat(resolved[0])
-	infoB, errB := os.Stat(resolved[1])
-	return errA == nil && errB == nil && os.SameFile(infoA, infoB), nil
+	// The deepest directory that exists, its links resolved, and the rest of the path below it as it is.
+	dir, rest := filepath.Dir(resolved), []string{filepath.Base(resolved)}
+	for {
+		evaluated, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(append([]string{evaluated}, rest...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", altshiftErrors.NewWithTrace(fmt.Errorf("filepath eval symlinks: %w", err), dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return resolved, nil
+		}
+		rest = append([]string{filepath.Base(dir)}, rest...)
+		dir = parent
+	}
+}
+
+// sameDestination says whether two output paths end at the same file, by whatever links, so that one would replace or
+// be written over the other.
+func sameDestination(a string, b string) (bool, error) {
+	// Both there already: the same file whatever the paths, /dev/stdout and /dev/fd/1 on one pipe included.
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB), nil
+	}
+
+	canonicalA, err := canonicalPath(a)
+	if err != nil {
+		return false, fmt.Errorf("canonical path: %w", err)
+	}
+	canonicalB, err := canonicalPath(b)
+	if err != nil {
+		return false, fmt.Errorf("canonical path: %w", err)
+	}
+
+	return canonicalA == canonicalB, nil
 }
 
 // prepareBook reads the sections into chunks and makes the outputs ready, so that nothing is synthesized, and paid
 // for, by a run that could not finish.
 func prepareBook(sectionsFile *os.File, outPath string, chaptersPath string, gap time.Duration) (*book, []string, error) {
-	if gap < 0 {
+	if gap < 0 || gap > maxGap {
 		return nil, nil, altshiftErrors.NewWithTrace(
-			fmt.Errorf("%w: the gap is %s, and must not be negative", altshiftErrors.ErrValidationError, gap),
+			fmt.Errorf("%w: the gap is %s, and must be from 0 to %s", altshiftErrors.ErrValidationError, gap, maxGap),
 		)
 	}
 
@@ -217,8 +260,9 @@ func (b *book) render(audio [][]byte) ([]byte, []byte, error) {
 	return append(tag, joined.Data...), append(listJSON, '\n'), nil
 }
 
-// commit writes the MP3, and then the chapters. Nothing is written unless all of it could be made; a chapters file
-// failing after the MP3 is in place leaves the MP3 there.
+// commit writes the MP3 and the chapters to their temporary files, and only once both are written puts them in place,
+// one rename after the other, so that a failure or a cancellation while writing leaves both files as they were, and
+// never a new MP3 beside an old run's chapters.
 func (b *book) commit(ctx context.Context, audio [][]byte) error {
 	if b == nil {
 		return altshiftErrors.NewWithTrace(nil_error.New("book"))
@@ -229,13 +273,25 @@ func (b *book) commit(ctx context.Context, audio [][]byte) error {
 		return errors.Join(fmt.Errorf("render: %w", err), b.discard())
 	}
 
-	if err := b.audio.commit(ctx, [][]byte{mp3Data}); err != nil {
-		return errors.Join(fmt.Errorf("output commit: %w", err), b.discard())
+	if err := b.audio.stage(ctx, [][]byte{mp3Data}); err != nil {
+		return errors.Join(fmt.Errorf("output stage: %w", err), b.discard())
+	}
+	if b.chapters != nil {
+		if err := b.chapters.stage(ctx, [][]byte{listJSON}); err != nil {
+			return errors.Join(fmt.Errorf("chapters stage: %w", err), b.discard())
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, b.discard())
 	}
 
+	if err := b.audio.place(); err != nil {
+		return errors.Join(fmt.Errorf("output place: %w", err), b.discard())
+	}
 	if b.chapters != nil {
-		if err := b.chapters.commit(ctx, [][]byte{listJSON}); err != nil {
-			return fmt.Errorf("chapters commit: %w", err)
+		// Only a rename stands between the two; should it fail, the MP3 is in place and the error says so.
+		if err := b.chapters.place(); err != nil {
+			return fmt.Errorf("chapters place: %w", err)
 		}
 	}
 

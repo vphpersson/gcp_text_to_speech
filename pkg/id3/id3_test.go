@@ -25,7 +25,7 @@ type readTag struct {
 	title    string
 	tocIDs   []string
 	tocFlags byte
-	chapters []readChapter
+	chapters []*readChapter
 }
 
 func readSize(t *testing.T, data []byte) int {
@@ -119,7 +119,7 @@ func parse(t *testing.T, tag []byte) *readTag {
 			}
 		case "CHAP":
 			elementID, rest := cString(t, body)
-			chapter := readChapter{id: elementID, start: binary.BigEndian.Uint32(rest), end: binary.BigEndian.Uint32(rest[4:])}
+			chapter := &readChapter{id: elementID, start: binary.BigEndian.Uint32(rest), end: binary.BigEndian.Uint32(rest[4:])}
 			if offsets := rest[8:16]; !bytes.Equal(offsets, bytes.Repeat([]byte{0xff}, 8)) {
 				t.Errorf("chapter %s gives byte offsets %v", elementID, offsets)
 			}
@@ -165,7 +165,7 @@ func TestTag(t *testing.T) {
 				title:    "The Peloponnesian War",
 				tocFlags: 0x03,
 				tocIDs:   []string{"ch0", "ch1"},
-				chapters: []readChapter{
+				chapters: []*readChapter{
 					{id: "ch0", title: "Preface", start: 0, end: 90500},
 					{id: "ch1", title: "Thucydides’ Beliefs", start: 92500, end: 200000},
 				},
@@ -174,12 +174,12 @@ func TestTag(t *testing.T) {
 		{
 			name:     "chapters and no title",
 			chapters: []*Chapter{{Title: "One", Start: 0, End: time.Second}},
-			expected: &readTag{tocFlags: 0x03, tocIDs: []string{"ch0"}, chapters: []readChapter{{id: "ch0", title: "One", end: 1000}}},
+			expected: &readTag{tocFlags: 0x03, tocIDs: []string{"ch0"}, chapters: []*readChapter{{id: "ch0", title: "One", end: 1000}}},
 		},
 		{
 			name:     "a chapter without a title",
 			chapters: []*Chapter{{Start: 0, End: time.Second}},
-			expected: &readTag{tocFlags: 0x03, tocIDs: []string{"ch0"}, chapters: []readChapter{{id: "ch0", end: 1000}}},
+			expected: &readTag{tocFlags: 0x03, tocIDs: []string{"ch0"}, chapters: []*readChapter{{id: "ch0", end: 1000}}},
 		},
 		{
 			name:     "a title past 127 bytes, whose size needs a second syncsafe byte",
@@ -235,7 +235,8 @@ func TestTag(t *testing.T) {
 				return
 			}
 			if read.title != testCase.expected.title || read.tocFlags != testCase.expected.tocFlags ||
-				!slices.Equal(read.tocIDs, testCase.expected.tocIDs) || !slices.Equal(read.chapters, testCase.expected.chapters) {
+				!slices.Equal(read.tocIDs, testCase.expected.tocIDs) ||
+				!slices.EqualFunc(read.chapters, testCase.expected.chapters, func(a, b *readChapter) bool { return *a == *b }) {
 				t.Errorf("read back %+v, want %+v", *read, *testCase.expected)
 			}
 		})

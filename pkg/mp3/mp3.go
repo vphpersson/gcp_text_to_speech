@@ -5,6 +5,7 @@ package mp3
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"time"
 
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
@@ -65,8 +66,6 @@ type Header struct {
 	SampleRate  int
 	Padding     bool
 	ChannelMode ChannelMode
-	// raw is the header as it was read.
-	raw uint32
 }
 
 // ParseHeader reads the frame header at the start of data. A free-format bitrate is refused: such a frame's length
@@ -115,8 +114,49 @@ func ParseHeader(data []byte) (*Header, error) {
 		SampleRate:  sampleRates[version][sampleRateIndex],
 		Padding:     raw>>9&1 == 1,
 		ChannelMode: ChannelMode(raw >> 6 & 0b11),
-		raw:         raw,
 	}, nil
+}
+
+// encode makes the header's four bytes from its fields, refusing what no header encodes, so that a Header made by hand
+// serves as well as a parsed one. The mode extension, copyright, original and emphasis bits are left 0.
+func (header *Header) encode() (uint32, error) {
+	rates, ok := sampleRates[header.Version]
+	if !ok {
+		return 0, altshiftErrors.NewWithTrace(fmt.Errorf("%w: MPEG version %d", altshiftErrors.ErrValidationError, header.Version))
+	}
+	if header.Layer < 1 || header.Layer > 3 {
+		return 0, altshiftErrors.NewWithTrace(fmt.Errorf("%w: layer %d", altshiftErrors.ErrValidationError, header.Layer))
+	}
+	sampleRateIndex := slices.Index(rates[:], header.SampleRate)
+	if sampleRateIndex < 0 {
+		return 0, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: a sample rate of %d for version %d", altshiftErrors.ErrValidationError, header.SampleRate, header.Version),
+		)
+	}
+	bitrates := bitratesVersion2[header.Layer]
+	if header.Version == Version1 {
+		bitrates = bitratesVersion1[header.Layer]
+	}
+	bitrateIndex := slices.Index(bitrates[1:], header.Bitrate/1000) + 1
+	if bitrateIndex < 1 || header.Bitrate%1000 != 0 {
+		return 0, altshiftErrors.NewWithTrace(
+			fmt.Errorf("%w: a bitrate of %d for this version and layer", altshiftErrors.ErrValidationError, header.Bitrate),
+		)
+	}
+	if header.ChannelMode < Stereo || header.ChannelMode > Mono {
+		return 0, altshiftErrors.NewWithTrace(fmt.Errorf("%w: channel mode %d", altshiftErrors.ErrValidationError, header.ChannelMode))
+	}
+
+	//nolint:gosec // every field is checked against its range above
+	raw := uint32(0x7ff)<<21 | uint32(header.Version)<<19 | uint32(4-header.Layer)<<17 |
+		uint32(bitrateIndex)<<12 | uint32(sampleRateIndex)<<10 | uint32(header.ChannelMode)<<6
+	if !header.Protected {
+		raw |= 1 << 16
+	}
+	if header.Padding {
+		raw |= 1 << 9
+	}
+	return raw, nil
 }
 
 // Samples is the number of samples per channel the frame holds.
@@ -200,14 +240,17 @@ func id3v2Length(data []byte) (int, error) {
 // isInfoFrame says whether the frame is a Xing, Info or VBRI header, which describes the stream rather than holding
 // audio.
 func isInfoFrame(frame *Frame) bool {
-	offset := HeaderLength
-	if frame.Header.Protected {
-		offset += 2
-	}
 	if frame.Header.Layer == 3 {
-		if at := offset + frame.Header.sideInfoLength(); at+4 <= len(frame.Data) {
-			if tag := string(frame.Data[at : at+4]); tag == "Xing" || tag == "Info" {
-				return true
+		// After the side information; LAME puts it there whether a CRC is there or not, which other encoders may count.
+		offsets := []int{HeaderLength + frame.Header.sideInfoLength()}
+		if frame.Header.Protected {
+			offsets = append(offsets, offsets[0]+2)
+		}
+		for _, at := range offsets {
+			if at+4 <= len(frame.Data) {
+				if tag := string(frame.Data[at : at+4]); tag == "Xing" || tag == "Info" {
+					return true
+				}
 			}
 		}
 	}
@@ -256,7 +299,7 @@ func Frames(data []byte) ([]*Frame, error) {
 }
 
 // Silence returns count frames of silence in the format of header, which must be Layer III: frames whose side
-// information gives no audio data at all, which a decoder plays as silence. They carry no CRC.
+// information gives no audio data at all, which a decoder plays as silence. They carry no CRC and no padding.
 func Silence(header *Header, count int) ([]byte, error) {
 	if header == nil {
 		return nil, altshiftErrors.NewWithTrace(nil_error.New("header"))
@@ -272,13 +315,13 @@ func Silence(header *Header, count int) ([]byte, error) {
 		)
 	}
 
-	// Unprotected, unpadded, and otherwise as header.
-	raw := header.raw | 1<<16
-	raw &^= 1 << 9
 	silent := *header
 	silent.Protected = false
 	silent.Padding = false
-	silent.raw = raw
+	raw, err := silent.encode()
+	if err != nil {
+		return nil, fmt.Errorf("encode: %w", err)
+	}
 
 	frame := make([]byte, silent.Length())
 	binary.BigEndian.PutUint32(frame, raw)
@@ -305,9 +348,11 @@ type Joined struct {
 	Duration time.Duration
 }
 
-// samplesDuration is how long samples last at rate.
+// samplesDuration is how long samples last at rate, in whole seconds and the rest, so that no product of the two
+// overflows.
 func samplesDuration(samples int64, rate int) time.Duration {
-	return time.Duration(samples) * time.Second / time.Duration(rate)
+	r := int64(rate)
+	return time.Duration(samples/r)*time.Second + time.Duration(samples%r)*time.Second/time.Duration(r)
 }
 
 // Join joins parts of MP3 audio, of one sample rate and channel count, into one stream, with gap's worth of silence
@@ -339,10 +384,11 @@ func Join(parts [][]byte, gap time.Duration) (*Joined, error) {
 	mono := first.ChannelMode == Mono
 	for i, frames := range partFrames {
 		for _, frame := range frames {
-			if frame.Header.SampleRate != first.SampleRate || (frame.Header.ChannelMode == Mono) != mono {
+			if frame.Header.Layer != first.Layer || frame.Header.SampleRate != first.SampleRate ||
+				(frame.Header.ChannelMode == Mono) != mono {
 				return nil, altshiftErrors.NewWithTrace(
 					fmt.Errorf(
-						"%w: part %d is not of the first part's sample rate and channel count",
+						"%w: part %d is not of the first part's layer, sample rate and channel count",
 						altshiftErrors.ErrValidationError, i+1,
 					),
 				)
@@ -354,7 +400,10 @@ func Join(parts [][]byte, gap time.Duration) (*Joined, error) {
 	silenceSamples := 0
 	if len(parts) > 1 && gap > 0 {
 		frameDuration := samplesDuration(int64(first.Samples()), first.SampleRate)
-		count := int((gap + frameDuration/2) / frameDuration)
+		count := int(gap / frameDuration)
+		if (gap%frameDuration)*2 >= frameDuration {
+			count++
+		}
 		var err error
 		if silence, err = Silence(first, count); err != nil {
 			return nil, fmt.Errorf("silence: %w", err)
